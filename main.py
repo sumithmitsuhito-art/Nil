@@ -33,8 +33,14 @@ def main() -> None:
             continue
         messages.append({"role":"user", "content":user_input})
 
-        answer = client.chat(messages)
-        print(f"AI:{answer}")
+        print(f"AI:", end="", flush=True)
+        parts = []
+        for piece in client.stream_chat(messages):
+            print(piece, end="", flush=True)
+            parts.append(piece)
+        print()
+
+        answer = "".join(parts)
         messages.append({"role":"assistant", "content":answer})
 
 if __name__ == "__main__":
