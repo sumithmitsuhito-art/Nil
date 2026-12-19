@@ -48,7 +48,7 @@ struct Console {
         return !w.empty()||!cancelled;
     }
 };
-static const char* help=R"(Nil 0.1.0   Windows / DeepSeek Messages
+static const char* help=R"(Nil 0.2.0   Windows / DeepSeek Messages
 nil [--cwd DIR] [--safe] [--trust] [--no-session | --continue | --resume [ID]] [任务]
 nil [-p | --json] [--trust] [--cwd DIR] 任务
 nil doctor | --version | --help
@@ -56,7 +56,10 @@ nil doctor | --version | --help
 --safe 禁用 Skill 自动加载。--no-session 不保存对话，文件操作仍生效。
 /auth [clear]  /model [ID]  /thinking [off|low|high|max]  /usage
 /context  /prompt  /rules  /pwd  /reload  /permissions [trust|revoke]
-/session  /new  /resume [ID]  /tree [节点]  /compact [重点]  /retry
+/session  /new  /resume [ID]  /sessions [搜索词]  /view ID  /name 名称
+/tree [节点]  /show 节点  /fork [节点]  /clone  /fork-from ID
+/archive ID  /restore ID  /delete ID [confirm]  /export [confirm ]路径.md|路径.jsonl
+/compact [重点]  /window [tokens]  /retry
 /skills  /agents  /jobs  /terminal  /diff  !命令  /quit
 )";
 static void fresh(Context& c){
@@ -76,7 +79,8 @@ static void openSession(Context& c,string id){
     next.session=id;
     bool other=false;
     for(auto& item:sessions(c))if(item["id"]==id){
-        if(item["cwd"]!=c.cwd.u8string())throw runtime_error("当前 "+c.cwd.u8string()+"，会话目录不同，请用 --cwd "+item["cwd"].get<string>());
+        if(item["archived"]==true)throw runtime_error("请先 /restore "+id);
+        if(item["cwd"]!=c.cwd.u8string())throw runtime_error("当前 "+c.cwd.u8string()+"，会话目录不同，可 /view ID、/fork-from ID，或 --cwd "+item["cwd"].get<string>());
         other=true;
     }
     if(!other)throw runtime_error("找不到会话");
@@ -98,7 +102,7 @@ int cli(int argc,wchar_t** argv){
     for(int i=1;i<argc;++i){
         string a=fs::path(argv[i]).u8string();
         if(a=="--help"||a=="--version"){
-            std::cout<<(a=="--help"?help:"Nil 0.1.0\n")<<(c.root/"data").u8string()<<"\n";return 0;
+            std::cout<<(a=="--help"?help:"Nil 0.2.0\n")<<(c.root/"data").u8string()<<"\n";return 0;
         }else if(a=="--cwd"&&i+1<argc)c.cwd=argv[++i];
         else if(a=="--safe")c.safe=true;
         else if(a=="--trust")remember=true;
@@ -149,7 +153,7 @@ int cli(int argc,wchar_t** argv){
     fresh(c);
     if(latest||resume){
         auto list=sessions(c);
-        if(latest)for(auto& item:list)if(item.at("cwd")==c.cwd.u8string()){id=item.at("id");break;}
+        if(latest)for(auto& item:list)if(!item.at("archived").get<bool>()&&!item.at("busy").get<bool>()&&item.at("cwd")==c.cwd.u8string()){id=item.at("id");break;}
         if(id.empty()){
             std::cerr<<list.dump(2)<<"\n";
             if(single||!console.interactive)return 3;
@@ -159,6 +163,7 @@ int cli(int argc,wchar_t** argv){
     }
     struct Cleanup {Context& c;~Cleanup(){if(c.state.value("trusted",false))shutdownSkills(c);}} cleanup{c};
     initRuntime(c);if(trusted)initSkills(c);
+    if(!id.empty())restoreReport(c);
     auto ui=c.state.value("ui",json::object());
     if(!single)c.emit(ui.value("greeting","Nil")+" · "+c.cwd.u8string()+" · "+c.model+
         (trusted?"":" · 未信任 /permissions trust")+(temp?" · 不保存会话":"")+(c.key.empty()?" · /auth 输入密钥":"")+" · /help\n");
@@ -173,6 +178,7 @@ int cli(int argc,wchar_t** argv){
         }
         if(line.empty())continue;
         try{
+            if(trusted)deliver(c);
             if(!task&&(line[0]=='/'||line[0]=='!')){
                 auto space=line.find(' ');
                 auto cmd=line.substr(0,space),arg=space==string::npos?"":line.substr(space+1);
@@ -194,18 +200,25 @@ int cli(int argc,wchar_t** argv){
                         if(!trusted){c.state["trusted"]=true;trusted=true;initRuntime(c);initSkills(c);}
                     }
                     c.emit(project+(trusted?" 已信任\n":" 未信任\n"));
-                }else if(cmd=="/session")c.emit(c.session+" "+(temp?"临时":(c.root/"data/sessions").u8string())+" "+project+" "+c.cwd.u8string()+"\n");
-                else if(cmd=="/usage")c.emit(std::to_string(c.state.value("tokens",0))+" tokens\n");
-                else if(cmd=="/new"||cmd=="/resume"){
-                    if(cmd=="/resume"&&arg.empty())c.emit(sessions(c).dump(2)+"\n");
-                    else{
-                        if(temp&&cmd=="/resume")throw runtime_error("临时会话不支持恢复");
-                        if(trusted)shutdownSkills(c);
-                        if(cmd=="/new")fresh(c);else openSession(c,arg);
-                        if(trusted)initSkills(c);
-                        c.emit(c.session+"\n");
-                    }
-                }else if(cmd=="/tree"||cmd=="/context"||cmd=="/prompt"||cmd=="/compact")conversationCommand(c,cmd,arg);
+                }else if(cmd=="/new"||cmd=="/resume"||cmd=="/clone"||cmd=="/fork"||cmd=="/fork-from"){
+                    if(cmd=="/resume"&&arg.empty()){c.emit(sessions(c).dump(2)+"\n");continue;}
+                    if(temp&&(cmd=="/resume"||cmd=="/fork-from"))throw runtime_error("临时会话不支持恢复");
+                    auto next=c;
+                    next.state={{"project",project},{"temporary",temp},{"trusted",trusted}};
+                    if(c.state.contains("agentPolicies"))next.state["agentPolicies"]=c.state["agentPolicies"];
+                    fresh(next);
+                    if(cmd=="/resume")openSession(next,arg);
+                    else if(cmd!="/new")duplicate(c,cmd=="/fork-from"?arg:c.session,next.session,cmd=="/fork"?arg:"");
+                    c=std::move(next);
+                    activate(c);
+                    initRuntime(c);
+                    if(trusted)initSkills(c);
+                    restoreReport(c);
+                    c.emit(c.session+"\n");
+                }else if(cmd=="/tree"||cmd=="/context"||cmd=="/prompt"||cmd=="/compact"||cmd=="/name"||
+                         cmd=="/sessions"||cmd=="/view"||cmd=="/archive"||cmd=="/restore"||cmd=="/delete"||
+                         cmd=="/window"||cmd=="/export"||cmd=="/show"||cmd=="/usage"||cmd=="/session")
+                    conversationCommand(c,cmd,arg);
                 else if(cmd=="/retry")line.clear();
                 else if(!trusted||(!runtimeCommand(c,line)&&!skillCommand(c,line)))throw runtime_error("命令不可用，请检查 /permissions 和 /help");
                 if(cmd!="/retry")continue;

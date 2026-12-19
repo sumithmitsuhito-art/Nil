@@ -1,6 +1,6 @@
 # Nil
 
-Windows x64 上使用 DeepSeek 的原生 C++ 命令行 Agent。当前为 0.1.0 开发版，使用行式交互。先看[实现进度与限制](docs/Nil-Status.md)，产品目标见[需求文档](docs/Nil-PRD.md)。
+Windows x64 上使用 DeepSeek 的原生 C++ 命令行 Agent。当前为 0.2.0 开发版，使用行式交互。先看[实现进度与限制](docs/Nil-Status.md)，产品目标见[需求文档](docs/Nil-PRD.md)。
 
 ## 从项目目录启动
 
@@ -29,9 +29,34 @@ D:\Tools\Nil\nil.exe
 | 保留、接管、停止 | `/jobs keep <ID>`、`/jobs attach <ID>`、`/jobs stop <ID>`。保留仅针对选定的命令 |
 | 复用 Bash 环境 | `/terminal new build`、`/terminal use build`、`/terminal reset build`、`/terminal close build`。支持保留目录与变量，交互式全屏应用不在本轮范围内 |
 
+### 管理会话和长对话
+
+| 需要做的事 | 在 Nil 中输入 |
+|---|---|
+| 找回昨天的对话 | `/sessions [搜索词]` 搜索，`/view <ID>` 查看，`/resume <ID>` 继续 |
+| 给当前任务命名，另开对话 | `/name 支付重构`、`/new` |
+| 查看与选择历史 | `/tree` 看节点，`/show <节点>` 读原消息，`/tree <节点>` 回到对应位置 |
+| 试另一条方案 | `/fork <节点>` 从该节点分叉，`/clone` 复制当前路径，`/fork-from <ID>` 从指定会话分叉。切换历史不会把磁盘文件还原 |
+| 整理旧会话 | `/archive <ID>` 归档，`/restore <ID>` 复原。删除前先归档，用 `/delete <ID>` 检查影响，确定后再加 `confirm` |
+| 本地导出 | `/export notes.md` 或 `/export notes.jsonl`。按提示检查目标，再用 `/export confirm notes.md` 确认。导出内容可能含项目资料 |
+| 长对话续做 | `/window` 查看上下文窗口，`/window <tokens>` 调整。`/compact 保留失败的测试和当前假设` 主动压缩并指定重点 |
+
+窗口默认按 128,000 Token 计算，给输出和工具结果各留 8,192。需要时根据所选模型手动调整。摘要会消耗模型额度。查看历史或分叉时，应以当前项目文件和任务的实际状态为准。
+
 ### 控制子 Agent
 
 `/agents` 查看任务。可用 `/agents settings {"enabled":true,"parallel":2,"timeoutMs":300000,"tokenBudget":30000}` 调整设置。子任务使用同一 DeepSeek 账户，实际运行会额外消耗额度。用 `/agents settings {"enabled":false}` 关闭委派。还可通过 `/agents status <ID>`、`/agents wait <ID>`、`/agents cancel <ID>` 查询、等待和停止。
+
+角色可以选调查 `research`、改代码 `code`、测试 `test` 和制作工具 `skill`。用 `/agents open <ID>` 查看记录。给正在工作的子任务追加说明用 `send`。在同一进程的原会话里，可用 `resume` 让已结束的子任务继续。切换会话不会把旧任务的消息投递到新对话。
+
+**让测试角色实际执行命令**　由你先登记允许执行的命令，模型只能选择登记的测试 ID。下面的示例适合含 `CMakeLists.txt` 的项目，只打印一行来演示调度。要跑真实测试，先把 `command` 换成你确认过的项目测试命令，并填好相关源文件与输出路径。
+
+```text
+/agents settings {"roles":["code","research","skill","test"],"readPaths":["."],"writePaths":["out"],"parallel":2,"tests":{"smoke":{"cwd":".","command":"echo TEST-PASS","sources":["CMakeLists.txt"],"outputs":["out"]}}}
+/agents new {"role":"test","task":"检查","acceptance":"报告退出码","testId":"smoke"}
+```
+
+这些设置只在当前进程的原会话生效。没有选择测试 ID 时只做静态检查。`sources` 决定检查哪些源文件在测试期间有变化，`outputs` 用来安排写入冲突。Bash 程序仍能以当前 Windows 用户的权限工作，请只登记可信命令。测试输出较长时会截取首尾。
 
 ## 本地构建
 

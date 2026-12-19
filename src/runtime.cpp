@@ -181,7 +181,8 @@ void initData(){
     }
     publish(data("tmp/write-check"),"ok");
 }
-ProcResult process(const Path& cwd,const vector<string>& args,string input,int timeoutMs){
+ProcResult managedProcess(const Path& cwd,const vector<string>& args,string input,int timeoutMs,const std::atomic_bool* cancel){
+    require(!cancel||!*cancel,"任务已取消");
     Child p(cwd,args);
     auto start=GetTickCount64();
     std::thread writer([&]{try{if(!input.empty())p.send(input);}catch(...){}p.in.reset();});
@@ -189,10 +190,13 @@ ProcResult process(const Path& cwd,const vector<string>& args,string input,int t
     for(;;){
         Child::drain(p.out,r.out);Child::drain(p.err,r.err);
         if(p.finished()){r.code=p.code();break;}
-        if(timeoutMs>0&&GetTickCount64()-start>=ULONGLONG(timeoutMs)){r.code=-1;break;}
+        if((cancel&&*cancel)||(timeoutMs>0&&GetTickCount64()-start>=ULONGLONG(timeoutMs))){r.code=-1;break;}
         Sleep(8);
     }
     p.job.reset();writer.join();Child::drain(p.out,r.out);Child::drain(p.err,r.err);return r;
+}
+ProcResult process(const Path& cwd,const vector<string>& args,string input,int timeoutMs){
+    return managedProcess(cwd,args,std::move(input),timeoutMs,nullptr);
 }
 
 Path projectRoot(const Path&cwd){
@@ -264,7 +268,10 @@ void keys(const json&a,vector<string> valid){
     for(auto& kv:a.items())require(std::find(valid.begin(),valid.end(),kv.key())!=valid.end(),"无效字段 "+kv.key());
 }
 bool under(const Path&p,const json& paths){
-    for(auto& v:paths)if(inside(p,fs::weakly_canonical(fs::u8path(v.get<string>()))))return true;
+    for(auto& v:paths){
+        auto root=fs::u8path(v.get<string>());
+        if(inside(p,root)&&same(root,fs::weakly_canonical(root)))return true;
+    }
     return false;
 }
 Path target(Context& c,string name,bool writing){
@@ -278,6 +285,7 @@ Path target(Context& c,string name,bool writing){
     bool draft=under(path,c.state.value("drafts",json::array()));
     require(inside(path,c.child?c.cwd:project(c))||draft,"超出允许目录 "+path.u8string());
     if(inside(path,home()))require(draft||(c.child&&inside(c.cwd,data("drafts"))),"禁止访问本体");
+    if(c.child&&c.state.contains("readPaths"))require(under(path,c.state.at("readPaths")),"超出子任务读取范围");
     if(writing){
         require(!c.child||under(path,c.state.value("writePaths",json::array())),"超出子任务写入范围");
         require(!busyPath(c,path),"其他任务正在修改 "+path.u8string());
@@ -349,6 +357,7 @@ json files(Context&c,string name,const json&a){
         require(!exists||load(p)==old,"提交前版本发生变化 "+p.u8string());
     });
     seen=version(next);
+    if(c.child)c.state["changedFiles"][p.u8string()]=seen;
     string diff=p.u8string()+"\n- "+old.substr(0,2048)+"\n+ "+next.substr(0,2048);
     c.state["diff"].push_back(diff);
     return {{"ok",true},{"path",p.u8string()},{"bytes",next.size()},{"mode",mode},{"version",seen},{"diffRef",c.state["diff"].size()}};
@@ -379,6 +388,10 @@ json web(Context& c,string name,const json&a){
     require(pos<=s.size(),"offset 超界");
     return {{"ok",true},{"url",url},{"title",page.value("title","")},{"content",s.substr(pos,end-pos)},{"nextOffset",end<s.size()?json(end):json(nullptr)}};
 }
+}
+string agentVersion(const Path& file){
+    require(same(file,fs::canonical(file))&&fs::is_regular_file(file),"被测文件失效");
+    return version(load(file));
 }
 void initRuntime(Context&c){
     c.cwd=fs::canonical(c.cwd);if(!c.child||!c.state.contains("project"))c.state["project"]=projectRoot(c.cwd).u8string();
@@ -551,6 +564,7 @@ json jobs(Context&c,const json&a,bool local){
         return {{"ok",true},{"jobs",all}};
     }
     if(op=="run"){
+        require(!busyPath(c,project(c)),"子任务正在写入，请等待后再启动 Bash");
         keys(a,{"action","command","terminal","cwd","background","timeoutMs","waitMs"});
         string cmd=field(a,"command");require(cmd.size()<=24000,"命令过长");
         string term=a.contains("terminal")?field(a,"terminal"):"";

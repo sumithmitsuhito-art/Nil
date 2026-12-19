@@ -19,5 +19,8 @@ inline string tail(std::istringstream& in){
 json agentCall(Context&,json,bool);
 json agentArgs(std::istringstream&);
 bool busyPath(Context&,const fs::path&);
+json agentPolicy(const Context&);
+string agentVersion(const fs::path&);
+ProcResult managedProcess(const fs::path&,const std::vector<string>&,string,int,const std::atomic_bool*);
 void stopAgents();
 }

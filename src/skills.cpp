@@ -391,9 +391,15 @@ json skillTools(Context& c){
         }
         tools.push_back({{"name",name},{"description",desc},{"input_schema",{{"type","object"},{"properties",props},{"required",{"action"}}}}});
     };
-    if(!c.state.contains("agentPolicy")||c.state.at("agentPolicy").value("enabled",true))
-        add("subagent","spawn (role research/test/code/skill, task, acceptance; code needs writePaths, skill needs skillId), list, status/wait/send/cancel/resume via agentId. Test is static only.",
-            "action role task acceptance cwd writePaths contextRefs skillId model effort timeoutMs tokenBudget agentId waitMs message");
+    auto policy=agentPolicy(c);
+    if(policy.at("enabled")==true){
+        json tests=json::array();
+        for(auto& kv:policy.at("tests").items()) tests.push_back(kv.key());
+        add("subagent","spawn (task, acceptance, role "+policy.at("roles").dump()+
+            "; code needs writePaths, skill needs skillId, test uses testId from "+tests.dump()+
+            " or static review), list, status/wait/send/cancel/resume via agentId. Only delegate within user scope.",
+            "action role task acceptance cwd writePaths contextRefs skillId testId model effort timeoutMs tokenBudget agentId waitMs message");
+    }
     if(c.safe) return tools;
     add("skill","search/list, inspect/load/unload, create/checkout draft, validate/test/diff/apply, rollback by revision. Use id. Inspect and test before apply. Tools update next request.",
         "action query id revision description");

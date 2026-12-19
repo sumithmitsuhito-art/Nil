@@ -51,6 +51,8 @@ int wmain(){
         };
         expect(loop(c,"test",fake)=="完成"&&request==2);
         string actual;std::ifstream(c.cwd/"file",std::ios::binary)>>actual;expect(actual=="你好");
+        expect(!writer(sessionPath(c),false));
+        history=Conversation{};
         std::ofstream(sessionPath(c),std::ios::app)<<"{";
         history=Conversation{};activate(c);
         expect(history.messages.size()==4);
@@ -63,6 +65,42 @@ int wmain(){
         expect(rejected&&history.messages.size()==5);
         history=Conversation{};activate(c);
         expect(history.messages.size()==5);
+        conversationCommand(c,"/name","needle");
+        expect(sessions(c,"needle").size()==1);
+        history.user(c,string(30000,'a'));
+        history.user(c,"keep");
+        auto before=history.messages;
+        try{history.compact(c,"focus",[](const json&,Stream&){throw std::runtime_error("broken");},50,true);}
+        catch(const std::runtime_error&){}
+        expect(history.messages==before);
+        int summaries=0;
+        auto summarize=[&](const json& body,Stream& r){
+            expect(!body.contains("tools")&&body.at("model")=="offline");
+            if(!summaries)expect(body.at("system").get<string>().find("focus")!=string::npos);
+            else expect(body.dump().find("first summary")!=string::npos);
+            r.blocks.push_back({{"type","text"},{"text","summary"}});
+            r.text=++summaries==1?"first summary":"next summary";
+            r.reason="end_turn";r.done=true;r.usage["output_tokens"]=10;
+        };
+        history.compact(c,"focus",summarize,50,true);
+        expect(history.messages.size()==2&&history.messages.back()["content"]=="keep");
+        history.user(c,string(5000,'b'));
+        int calls=0;
+        try{
+            loop(c,"last",[&](const json& body,Stream& r){
+                if(body.contains("tools")){++calls;throw Overflow();}
+                summarize(body,r);
+            });
+        }catch(const Overflow&){}
+        expect(calls==2&&summaries==2&&history.summaryTokens==20);
+        auto original=c.session;
+        duplicate(c,original,original+"-clone","");
+        c.session+="-clone";activate(c);
+        expect(history.messages.back()["content"]=="last");
+        conversationCommand(c,"/archive",original);
+        conversationCommand(c,"/restore",original);
+        conversationCommand(c,"/export","confirm test.jsonl");
+        expect(fs::file_size(c.cwd/"test.jsonl")>0);
         shutdownSkills(c);return 0;
     }catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}
 }

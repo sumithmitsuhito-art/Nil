@@ -40,7 +40,11 @@ string agentMessages(Context&);
 namespace nil {
 void activate(Context&);
 void conversationCommand(Context&,string,string);
-json sessions(Context&);
+json sessions(Context&,const string& filter="");
+string agentStatus(Context&);
+void deliver(Context&);
+void duplicate(Context&,string source,string id,string node);
+void restoreReport(Context&);
 string redact(string,const string&);
 
 }

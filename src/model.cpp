@@ -2,6 +2,8 @@
 #include <windows.h>
 #include <winhttp.h>
 #include <set>
+#include <regex>
+#include <unordered_set>
 #include <chrono>
 #include <thread>
 
@@ -9,6 +11,7 @@ namespace nil {
 using namespace std::chrono;
 using std::runtime_error;
 
+struct Overflow:std::runtime_error {Overflow():std::runtime_error("上下文超限，请 /compact 或 /new"){}};
 struct HttpHandle {
     HINTERNET h;
     HttpHandle(HINTERNET value):h(value) {
@@ -48,6 +51,13 @@ static void post(Context& c,const string& path,const json& payload,std::function
             for(int i=0;i<(10<<attempt)&&!*c.cancel;i++) std::this_thread::sleep_for(milliseconds(100));
             continue;
         }
+        if(status==413)throw Overflow();
+        if(status==400){
+            DWORD got=0;char msg[8192]{};
+            WinHttpReadData(req.h,msg,sizeof(msg),&got);
+            string detail(msg,got);
+            if(detail.find("context")!=string::npos||detail.find("too long")!=string::npos)throw Overflow();
+        }
         if(status!=200) throw runtime_error("DeepSeek HTTP "+std::to_string(status)+
             (status==401?" 鉴权失败":status==402?" 余额不足":status==429?" 限流":status==400?" 检查模型、思考档位和上下文长度":" 请求失败"));
         DWORD count; char buf[8192]; size_t bytes=0;
@@ -77,6 +87,7 @@ struct Stream {
     static void require(bool ok){if(!ok) throw runtime_error("DeepSeek 流不完整或格式错误，未执行工具");}
     void event(const json& e){
         auto type=e.at("type").get<string>();
+        if(type=="error"&&e.dump().find("context")!=string::npos)throw Overflow();
         if(type=="error") throw runtime_error("DeepSeek 流返回错误");
         if(type=="ping") return;
         require(!done);
@@ -190,149 +201,13 @@ fs::path sessionPath(const Context& c){
         throw runtime_error("会话 ID 非法");
     return c.root/"data"/"sessions"/(c.session+".jsonl");
 }
-json sessions(Context& c){
-    std::vector<fs::directory_entry> files;
-    for(auto& e:fs::directory_iterator(c.root/"data"/"sessions"))
-        if(e.path().extension()==".jsonl")files.push_back(e);
-    std::sort(files.begin(),files.end(),[](auto& a,auto& b){return a.last_write_time()>b.last_write_time();});
-    json list=json::array();
-    for(auto& e:files){
-        string line;std::ifstream f(e.path(),std::ios::binary);
-        if(std::getline(f,line)){
-            auto first=json::parse(line,nullptr,false);
-            if(first.is_object()&&!first.value("child",true)&&first.value("project","")==c.state.at("project"))
-                list.push_back({{"id",e.path().stem().u8string()},{"cwd",first.at("cwd")}});
-        }
-    }
-    return list;
-}
-struct Conversation {
-    string session;
-    json messages=json::array();
-    int id=0,parent=0;
-    bool needsNewline=false;
-    std::map<int,json> tree;
-    void apply(Context& c,const json& e){
-        parent=e.at("id");
-        if(e.contains("messages"))for(auto& m:e["messages"])messages.push_back(m);
-        if(e.contains("snapshot"))messages=e.at("snapshot");
-        c.model=e.at("model");
-        c.thinking=e.at("thinking");
-        c.state["tokens"]=e.at("tokens");
-    }
-    void select(Context& c,int target){
-        std::vector<int> path;
-        while(target){
-            path.push_back(target);
-            int p=tree.at(target).at("parent");
-            if(p>=target)throw runtime_error("会话树损坏");
-            target=p;
-        }
-        messages=json::array();parent=0;
-        for(auto it=path.rbegin();it!=path.rend();++it)apply(c,tree.at(*it));
-    }
-    void load(Context& c){
-        session=c.session;
-        if(!c.state.value("temporary",false)){
-            std::ifstream f(sessionPath(c),std::ios::binary);
-            string line;
-            while(std::getline(f,line)){
-                needsNewline=f.eof();
-                auto e=json::parse(line,nullptr,false);
-                if(e.is_discarded()){c.emit("忽略损坏的会话记录\n");continue;}
-                if(e.at("cwd")!=c.cwd.u8string()||e.at("child")!=c.child)throw runtime_error("会话目录或角色不同，请明确使用原 --cwd");
-                id=e.at("id");
-                tree[id]=e;
-            }
-            select(c,id);
-        }
-    }
-    void save(Context& c,json e){
-        e.update({{"id",id+1},{"parent",parent},{"child",c.child},{"project",c.state.at("project")},{"cwd",c.cwd.u8string()},
-            {"model",c.model},{"thinking",c.thinking},{"tokens",c.state.value("tokens",0)}});
-        auto line=redact(e.dump(-1,' ',false,json::error_handler_t::replace),c.key);
-        e=json::parse(line);
-        if(!c.state.value("temporary",false)){
-            std::ofstream f(sessionPath(c),std::ios::app|std::ios::binary);
-            if(needsNewline)f<<'\n';
-            if(!(f<<line<<"\n"<<std::flush))throw runtime_error("会话写入失败");
-            needsNewline=false;
-        }
-        tree[++id]=e;
-        apply(c,e);
-    }
-    void user(Context& c,const string& s){
-        save(c,{{"messages",json::array({json{{"role","user"},{"content",s}}})}});
-    }
-    bool pending()const{
-        return !messages.empty()&&messages.back().at("role")=="assistant"&&
-            std::any_of(messages.back()["content"].begin(),messages.back()["content"].end(),
-                [](auto& b){return b.at("type")=="tool_use";});
-    }
-    void result(Context& c,json results){
-        save(c,{{"messages",json::array({json{{"role","user"},{"content",results}}})}});
-    }
-    void recover(Context& c){
-        if(!pending())return;
-        json r=json::array();
-        for(auto& b:messages.back()["content"])if(b.at("type")=="tool_use")
-            r.push_back({{"type","tool_result"},{"tool_use_id",b.at("id")},{"is_error",true},{"content","中断，结果未知。先查现场，不要重复执行。"}});
-        result(c,r);
-        c.emit("上次工具执行中断，结果未知，已标记；请检查现场。\n");
-    }
-    void compact(Context& c,const string& focus){
-        recover(c);
-        auto before=messages.dump().size();
-        size_t start=messages.size();
-        while(start>0){
-            --start;
-            if(messages[start]["role"]=="user"&&messages[start]["content"].is_string()&&messages.size()-start>=6)break;
-        }
-        if(!start)throw runtime_error("没有可裁剪的旧轮次");
-        string memory="旧轮次摘录，已截断。检查当前磁盘和任务状态。重点 "+focus+"\n";
-        for(size_t i=0;i<start;++i){
-            auto& content=messages[i]["content"];
-            if(content.is_string()) memory+="用户 "+content.get<string>().substr(0,500)+"\n";
-            else for(auto& b:content){
-                if(b["type"]=="tool_use")memory+=b["name"].get<string>()+" "+b["input"].dump().substr(0,180)+"\n";
-                if(b["type"]=="text")memory+=b["text"].get<string>().substr(0,400)+"\n";
-            }
-        }
-        if(memory.size()>10000) memory=memory.substr(memory.size()-10000);
-        json snap=json::array();
-        for(size_t i=start;i<messages.size();++i)snap.push_back(messages[i]);
-        snap[0]["content"]=memory+"\n当前任务 "+snap[0]["content"].get<string>();
-        auto after=snap.dump(-1,' ',false,json::error_handler_t::replace).size();
-        if(after>=before)throw runtime_error("无法继续裁剪");
-        save(c,{{"snapshot",snap}});
-        c.emit("历史裁剪 "+std::to_string(before)+" → "+std::to_string(after)+" bytes\n");
-    }
-};
-thread_local Conversation history;
-void activate(Context& c){
-    if(history.session!=c.session){
-        Conversation next;next.load(c);history=std::move(next);
-    }
-}
-void conversationCommand(Context& c,string command,string arg){
-    activate(c);
-    if(command=="/compact") history.compact(c,arg);
-    else if(command=="/tree"){
-        if(!arg.empty()){
-            history.select(c,std::stoi(arg));
-            history.save(c,{{"event","branch"}});
-            history.recover(c);
-        }
-        for(auto& [i,e]:history.tree)
-            c.emit(std::to_string(i)+" ← "+std::to_string(e.at("parent").get<int>())+
-                (e.contains("messages")?" "+e["messages"][0]["role"].get<string>():" 设置/分支")+"\n");
-    }else if(command=="/context"||command=="/prompt"){
-        auto tools=catalog(c);
-        c.emit(redact(systemPrompt(c,tools)+"\n"+tools.dump(2)+"\n历史 "+std::to_string(history.messages.dump().size())+" bytes\n",c.key));
-    }else history.save(c,{{"event",command}});
-}
-
 using Transport=std::function<void(const json&,Stream&)>;
+static Transport live(Context& c){
+    return [&](const json& body,Stream& stream){
+        post(c,"/anthropic/v1/messages",body,[&](string chunk){stream.feed(chunk);});
+    };
+}
+#include "conversation.inc"
 static string loop(Context& c,const string& prompt,Transport transport){
     activate(c);
     history.recover(c);
@@ -345,7 +220,8 @@ static string loop(Context& c,const string& prompt,Transport transport){
         auto extra=agentMessages(c);
         if(!extra.empty()) history.user(c,extra);
         auto tools=catalog(c);
-        if(history.messages.dump().size()>800000)history.compact(c,"");
+        int overhead=history.estimate(tools)+history.estimate(systemPrompt(c,tools))+128;
+        history.compact(c,"",transport,overhead,false);
         int budget=c.state.value("tokenBudget",INT_MAX)-c.state.value("tokens",0);
         if(budget<=0)throw runtime_error("已达到 token 预算");
         json body={{"model",c.model},{"max_tokens",std::min(8192,budget)},{"stream",true},{"messages",history.messages},
@@ -353,10 +229,17 @@ static string loop(Context& c,const string& prompt,Transport transport){
         if(c.thinking!="off")body["output_config"]={{"effort",c.thinking}};
         if(!tools.empty())body["tools"]=tools;
         Stream stream{c};
-        transport(body,stream);
-        stream.finish();
+        try{transport(body,stream);stream.finish();}
+        catch(const Overflow&){
+            if(stream.started)throw;
+            history.compact(c,"服务端上下文超限",transport,overhead,true);
+            body["messages"]=history.messages;
+            transport(body,stream);stream.finish();
+        }
+        if(auto actual=stream.usage.value("input_tokens",0);actual>0)
+            history.rate=std::clamp(1.1*actual/body.dump().size(),0.28,1.0);
         c.state["tokens"]=c.state.value("tokens",0)+stream.usage.value("input_tokens",0)+stream.usage.value("output_tokens",0);
-        history.save(c,{{"messages",json::array({json{{"role","assistant"},{"content",stream.blocks}}})},{"usage",stream.usage}});
+        history.save(c,{{"messages",json::array({json{{"role","assistant"},{"content",stream.blocks}}})},{"usage",stream.usage},{"journal",true}});
         if(stream.ids.empty())return stream.text;
         json results=json::array();
         bool stalled=false;
@@ -366,6 +249,7 @@ static string loop(Context& c,const string& prompt,Transport transport){
             auto& input=b.at("input");
             string fingerprint=name+input.dump();
             repeats=last==fingerprint?repeats+1:1;last=fingerprint;
+            history.save(c,{{"started",b.at("id")},{"event","started"}});
             json r;
             auto start=steady_clock::now();
             try{
@@ -383,6 +267,7 @@ static string loop(Context& c,const string& prompt,Transport transport){
             string s=r.dump(-1,' ',false,json::error_handler_t::replace);
             if(s.size()>52000)s=s.substr(0,52000)+"… 已截断";
             results.push_back({{"type","tool_result"},{"tool_use_id",b.at("id")},{"is_error",!ok},{"content",s}});
+            history.save(c,{{"finished",results.back()},{"event","finished"}});
         }
         history.result(c,results);
         if(stalled)throw runtime_error("连续重复工具调用，已暂停");
@@ -392,8 +277,6 @@ static string loop(Context& c,const string& prompt,Transport transport){
 
 string runAgent(Context& c,const string& prompt){
     if(c.key.empty()) throw runtime_error("请先 /auth 或设置 DEEPSEEK_API_KEY");
-    return loop(c,prompt,[&](const json& body,Stream& stream){
-        post(c,"/anthropic/v1/messages",body,[&](string chunk){stream.feed(chunk);});
-    });
+    return loop(c,prompt,live(c));
 }
 }
