@@ -1,0 +1,46 @@
+#pragma once
+#include <nlohmann/json.hpp>
+#include <filesystem>
+#include <functional>
+#include <atomic>
+#include <memory>
+namespace nil {
+using json=nlohmann::json;
+namespace fs=std::filesystem;
+using std::string;
+struct Context {
+    fs::path root,cwd;
+    string session,model,thinking,key,rules;
+    bool safe=false,child=false;
+    std::shared_ptr<std::atomic_bool> cancel=std::make_shared<std::atomic_bool>(false);
+    std::function<void(string)> emit;
+    json state=json::object();
+};
+struct ProcResult {int code; std::string out,err;};
+ProcResult process(const fs::path& cwd, const std::vector<string>& args, string input="", int timeoutMs=300000);
+int watchJob(string id);
+void initRuntime(Context&);
+json runtimeTools(Context&);
+json runtimeCall(Context&,const string&,const json&);
+bool runtimeCommand(Context&,const string&);
+void initSkills(Context&);
+json skillTools(Context&);
+json skillCall(Context&,const string&,const json&);
+bool skillCommand(Context&,const string&);
+string skillPrompt(Context&);
+void shutdownSkills(Context&);
+string runAgent(Context&, const string& prompt);
+}
+namespace nil {
+void initData();
+fs::path projectRoot(const fs::path& cwd);
+json webPost(Context&, const string& endpoint,const json& body);
+string agentMessages(Context&);
+}
+namespace nil {
+void activate(Context&);
+void conversationCommand(Context&,string,string);
+json sessions(Context&);
+string redact(string,const string&);
+
+}

@@ -1,0 +1,229 @@
+#include "nil.hpp"
+#include <windows.h>
+#include <iostream>
+#include <fstream>
+#include <mutex>
+#include <sstream>
+#include <chrono>
+
+namespace nil {
+using std::runtime_error;
+static std::atomic_bool cancelled;
+static BOOL WINAPI control(DWORD code){
+    if(code!=CTRL_C_EVENT&&code!=CTRL_BREAK_EVENT)return FALSE;
+    cancelled=true;
+    return TRUE;
+}
+struct Console {
+    UINT in=GetConsoleCP(),out=GetConsoleOutputCP();
+    HANDLE input=GetStdHandle(STD_INPUT_HANDLE);
+    DWORD mode{};
+    bool interactive=GetConsoleMode(input,&mode);
+    Console(){
+        if(in) SetConsoleCP(CP_UTF8);
+        if(out) SetConsoleOutputCP(CP_UTF8);
+        SetConsoleCtrlHandler(control,TRUE);
+    }
+    ~Console(){
+        SetConsoleCtrlHandler(control,FALSE);
+        if(in) SetConsoleCP(in);
+        if(out) SetConsoleOutputCP(out);
+        if(interactive) SetConsoleMode(input,mode);
+    }
+    bool read(string& line,bool hidden=false){
+        if(!interactive){
+            if(hidden)throw runtime_error("/auth 需要交互终端");
+            return bool(std::getline(std::cin,line));
+        }
+        if(hidden&&!SetConsoleMode(input,mode&~ENABLE_ECHO_INPUT))throw runtime_error("无法隐藏输入");
+        std::wstring w; wchar_t buf[1024];DWORD n;
+        while(ReadConsoleW(input,buf,1024,&n,nullptr)&&n){
+            w.append(buf,n);
+            if(w.back()==L'\n')break;
+        }
+        if(hidden){SetConsoleMode(input,mode);std::cout<<"\n";}
+        if(w.empty()||w.front()==26)return false;
+        while(!w.empty()&&(w.back()==L'\r'||w.back()==L'\n'))w.pop_back();
+        line=fs::path(w).u8string();
+        return !w.empty()||!cancelled;
+    }
+};
+static const char* help=R"(Nil 0.1.0   Windows / DeepSeek Messages
+nil [--cwd DIR] [--safe] [--trust] [--no-session | --continue | --resume [ID]] [任务]
+nil [-p | --json] [--trust] [--cwd DIR] 任务
+nil doctor | --version | --help
+--trust 本次信任项目，允许工具与进程按当前用户权限工作。
+--safe 禁用 Skill 自动加载。--no-session 不保存对话，文件操作仍生效。
+/auth [clear]  /model [ID]  /thinking [off|low|high|max]  /usage
+/context  /prompt  /rules  /pwd  /reload  /permissions [trust|revoke]
+/session  /new  /resume [ID]  /tree [节点]  /compact [重点]  /retry
+/skills  /agents  /jobs  /terminal  /diff  !命令  /quit
+)";
+static void fresh(Context& c){
+    using namespace std::chrono;
+    c.session=std::to_string(duration_cast<microseconds>(system_clock::now().time_since_epoch()).count())+"-"+std::to_string(GetCurrentProcessId());
+    c.state["tokens"]=0;
+}
+static void trust(Context& c,bool allow){
+    auto file=c.root/"data/config/trust.json";
+    json grant=json::object();
+    if(fs::exists(file))std::ifstream(file)>>grant;
+    grant[c.state.at("project").get<string>()]=allow;
+    if(!(std::ofstream(file)<<grant.dump(2)))throw runtime_error("信任设置写入失败");
+}
+static void openSession(Context& c,string id){
+    auto next=c;
+    next.session=id;
+    bool other=false;
+    for(auto& item:sessions(c))if(item["id"]==id){
+        if(item["cwd"]!=c.cwd.u8string())throw runtime_error("当前 "+c.cwd.u8string()+"，会话目录不同，请用 --cwd "+item["cwd"].get<string>());
+        other=true;
+    }
+    if(!other)throw runtime_error("找不到会话");
+    activate(next);c=std::move(next);
+}
+
+int cli(int argc,wchar_t** argv){
+    Context c;
+    wchar_t exe[32768];auto n=GetModuleFileNameW(nullptr,exe,32768);
+    if(!n||n==32768)throw runtime_error("无法获取本体路径");
+    c.root=fs::canonical(exe).parent_path();
+    if(argc==3&&std::wstring(argv[1])==L"--nil-watch")return watchJob(fs::path(argv[2]).u8string());
+    Console console;
+    c.cancel=std::shared_ptr<std::atomic_bool>(&cancelled,[](auto*){});
+    c.cwd=fs::current_path();
+    c.model="deepseek-v4-pro";c.thinking="high";
+    bool single=false,events=false,doctor=false,remember=false,resume=false,latest=false,temp=false;
+    string first,id;
+    for(int i=1;i<argc;++i){
+        string a=fs::path(argv[i]).u8string();
+        if(a=="--help"||a=="--version"){
+            std::cout<<(a=="--help"?help:"Nil 0.1.0\n")<<(c.root/"data").u8string()<<"\n";return 0;
+        }else if(a=="--cwd"&&i+1<argc)c.cwd=argv[++i];
+        else if(a=="--safe")c.safe=true;
+        else if(a=="--trust")remember=true;
+        else if(a=="--no-session")temp=true;
+        else if(a=="--continue")latest=true;
+        else if(a=="--resume"){
+            resume=true;
+            if(i+1<argc&&argv[i+1][0]!=L'-')id=fs::path(argv[++i]).u8string();
+        }else if(a=="-p")single=true;
+        else if(a=="--json")events=true;
+        else if(a=="doctor"&&argc==2)doctor=true;
+        else if(a.empty()||a.front()=='-'||!first.empty()){std::cerr<<help;return 2;}
+        else first=a;
+    }
+    if((single&&events)||((single||events)&&first.empty())||(int(temp)+resume+latest>1)||!fs::is_directory(c.cwd)){
+        std::cerr<<"参数或工作目录无效\n";return 2;
+    }
+    single|=events;
+    c.cwd=fs::canonical(c.cwd);
+    if(auto key=_wgetenv(L"DEEPSEEK_API_KEY"))c.key=fs::path(key).u8string();
+    _wputenv_s(L"DEEPSEEK_API_KEY",L"");
+    initData();
+    if(doctor){
+        auto git=process(c.root,{"git","--version"}),bash=process(c.root,{"bash","--version"});
+        std::cout<<"Nil "<<c.root.u8string()<<"\ncwd "<<c.cwd.u8string()<<"\ndata 可写 / UTF-8\n"<<git.out<<git.err<<bash.out<<bash.err;
+        return git.code||bash.code;
+    }
+    auto project=projectRoot(c.cwd).u8string();
+    c.state["project"]=project;c.state["temporary"]=temp;
+    auto file=c.root/"data/config/trust.json";
+    json grants=json::object();
+    if(fs::exists(file))std::ifstream(file)>>grants;
+    bool trusted=remember||grants.value(project,false);
+    if(!trusted&&!grants.contains(project)&&console.interactive&&!single){
+        std::cout<<"项目 "<<project<<"\n信任后将加载项目规则、Skill，允许按当前用户权限执行命令，任务上下文会发送到 DeepSeek。\n[y] 记住信任 / [n] 记住跳过 / [q] 退出 / 回车仅本次跳过 > "<<std::flush;
+        string s;if(!console.read(s)||s=="q")return 3;
+        if(s=="y"||s=="n")trust(c,trusted=s=="y");
+    }
+    if(!trusted&&single){std::cerr<<"需要项目授权 --trust\n";return 3;}
+    c.state["trusted"]=trusted;
+    std::mutex output;
+    c.emit=[&](string s){
+        std::lock_guard guard(output);
+        for(char& ch:s)if((unsigned char)ch<32&&ch!='\n'&&ch!='\r'&&ch!='\t')ch='?';
+        if(events)std::cout<<json{{"event","output"},{"text",s}}.dump(-1,' ',false,json::error_handler_t::replace)<<"\n"<<std::flush;
+        else if(!single)std::cout<<s<<std::flush;
+    };
+    fresh(c);
+    if(latest||resume){
+        auto list=sessions(c);
+        if(latest)for(auto& item:list)if(item.at("cwd")==c.cwd.u8string()){id=item.at("id");break;}
+        if(id.empty()){
+            std::cerr<<list.dump(2)<<"\n";
+            if(single||!console.interactive)return 3;
+            std::cout<<"ID（回车新建）> "<<std::flush;console.read(id);
+        }
+        if(!id.empty())openSession(c,id);
+    }
+    struct Cleanup {Context& c;~Cleanup(){if(c.state.value("trusted",false))shutdownSkills(c);}} cleanup{c};
+    initRuntime(c);if(trusted)initSkills(c);
+    auto ui=c.state.value("ui",json::object());
+    if(!single)c.emit(ui.value("greeting","Nil")+" · "+c.cwd.u8string()+" · "+c.model+
+        (trusted?"":" · 未信任 /permissions trust")+(temp?" · 不保存会话":"")+(c.key.empty()?" · /auth 输入密钥":"")+" · /help\n");
+    for(;;){
+        cancelled=false;
+        string line;
+        bool task=!first.empty();
+        if(task)line=std::exchange(first,string{});
+        else{
+            c.emit(c.state.value("ui",json::object()).value("prompt","> "));
+            if(!console.read(line))break;
+        }
+        if(line.empty())continue;
+        try{
+            if(!task&&(line[0]=='/'||line[0]=='!')){
+                auto space=line.find(' ');
+                auto cmd=line.substr(0,space),arg=space==string::npos?"":line.substr(space+1);
+                if(cmd=="/quit"||cmd=="/exit")break;
+                if(cmd=="/help")c.emit(help);
+                else if(cmd=="/auth"){
+                    if(arg=="clear")c.key.clear();
+                    else if(arg.empty()){c.emit("DeepSeek API Key（仅本次）> ");console.read(c.key,true);}
+                    else throw runtime_error("请单独输入 /auth");
+                }else if(cmd=="/model"||cmd=="/thinking"){
+                    if(cmd=="/thinking"&&!arg.empty()&&arg!="off"&&arg!="low"&&arg!="high"&&arg!="max")throw runtime_error("off|low|high|max");
+                    auto& field=cmd=="/model"?c.model:c.thinking;
+                    if(!arg.empty()){field=arg;conversationCommand(c,cmd,arg);}
+                    c.emit(field+"\n");
+                }else if(cmd=="/permissions"){
+                    if(arg=="trust"||arg=="revoke"){
+                        trust(c,arg=="trust");
+                        if(arg=="revoke"){c.emit("授权已撤销，退出当前会话\n");break;}
+                        if(!trusted){c.state["trusted"]=true;trusted=true;initRuntime(c);initSkills(c);}
+                    }
+                    c.emit(project+(trusted?" 已信任\n":" 未信任\n"));
+                }else if(cmd=="/session")c.emit(c.session+" "+(temp?"临时":(c.root/"data/sessions").u8string())+" "+project+" "+c.cwd.u8string()+"\n");
+                else if(cmd=="/usage")c.emit(std::to_string(c.state.value("tokens",0))+" tokens\n");
+                else if(cmd=="/new"||cmd=="/resume"){
+                    if(cmd=="/resume"&&arg.empty())c.emit(sessions(c).dump(2)+"\n");
+                    else{
+                        if(temp&&cmd=="/resume")throw runtime_error("临时会话不支持恢复");
+                        if(trusted)shutdownSkills(c);
+                        if(cmd=="/new")fresh(c);else openSession(c,arg);
+                        if(trusted)initSkills(c);
+                        c.emit(c.session+"\n");
+                    }
+                }else if(cmd=="/tree"||cmd=="/context"||cmd=="/prompt"||cmd=="/compact")conversationCommand(c,cmd,arg);
+                else if(cmd=="/retry")line.clear();
+                else if(!trusted||(!runtimeCommand(c,line)&&!skillCommand(c,line)))throw runtime_error("命令不可用，请检查 /permissions 和 /help");
+                if(cmd!="/retry")continue;
+            }
+            auto answer=runAgent(c,line);
+            if(events)std::cout<<json{{"event","done"},{"answer",answer},{"session",c.session}}.dump()<<"\n";
+            else if(single)std::cout<<answer<<"\n";
+            else c.emit("\n");
+            if(single)return 0;
+        }catch(const std::exception& e){
+            std::cerr<<redact(e.what(),c.key)<<"\n";
+            if(single)return cancelled?130:(c.key.empty()?3:1);
+        }
+    }
+    return 0;
+}
+}
+int wmain(int argc,wchar_t** argv){
+    try{return nil::cli(argc,argv);}
+    catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}
+}

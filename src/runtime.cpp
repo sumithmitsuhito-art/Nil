@@ -1,0 +1,749 @@
+#include "nil.hpp"
+#include <windows.h>
+#include <bcrypt.h>
+#include <fstream>
+#include <map>
+#include <mutex>
+#include <thread>
+#include <sstream>
+#include <algorithm>
+#pragma comment(lib, "bcrypt")
+namespace nil {
+bool busyPath(Context&,const fs::path&);
+namespace {
+using Path=fs::path;
+using std::wstring;
+using std::vector;
+void require(bool ok,string reason) { if(!ok) throw std::runtime_error(reason); }
+struct Handle {
+    HANDLE h=nullptr;
+    Handle(HANDLE p=nullptr):h(p){}
+    Handle(const Handle&)=delete;
+    operator HANDLE() const {return h;}
+    void reset(HANDLE p=nullptr){if(h && h!=INVALID_HANDLE_VALUE) CloseHandle(h);h=p;}
+    ~Handle(){reset();}
+};
+Path imagePath(HANDLE proc=GetCurrentProcess()){
+    wchar_t buf[32768]; DWORD n=32768;
+    require(QueryFullProcessImageNameW(proc,0,buf,&n),"无法定位进程");
+    return fs::canonical(buf);
+}
+const Path& home(){ static const Path p=imagePath().parent_path();return p; }
+bool same(const Path&a,const Path&b){
+    return CompareStringOrdinal(a.c_str(),-1,b.c_str(),-1,TRUE)==CSTR_EQUAL;
+}
+bool inside(Path p,const Path&root){
+    for(;;){
+        if(same(p,root))return true;
+        if(p==p.parent_path())return false;
+        p=p.parent_path();
+    }
+}
+Path checked(Path p){
+    require(inside(fs::weakly_canonical(p),home()),"数据目录越界 "+p.u8string());
+    return p;
+}
+Path data(Path rel){return checked(home()/"data"/rel);}
+string token(){
+    unsigned char b[12];require(BCryptGenRandom(nullptr,b,sizeof b,BCRYPT_USE_SYSTEM_PREFERRED_RNG)==0,"random");
+    string id="J";for(auto c:b){id+="0123456789abcdef"[c>>4];id+="0123456789abcdef"[c&15];}return id;
+}
+string load(Path p,size_t cap=16777216){
+    require(fs::is_regular_file(p),"文件缺失或不是普通文件 "+p.u8string());
+    auto n=fs::file_size(p);
+    require(n<=cap,"文件超出预算 "+p.u8string());
+    std::ifstream f(p,std::ios::binary);
+    string s(size_t(n),'\0');
+    require(bool(f.read(s.data(),s.size())),"文件不可读 "+p.u8string());return s;
+}
+void publish(Path p,const string&s,bool replace=true,const std::function<void()>& verify={}){
+    auto tmp=data(Path("tmp")/token());
+    Handle file(CreateFileW(tmp.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr));
+    DWORD n;
+    require(WriteFile(file,s.data(),DWORD(s.size()),&n,nullptr)&&n==s.size()&&FlushFileBuffers(file),"写入失败 "+tmp.u8string());
+    file.reset();
+    if(verify) verify();
+    for(int i=0;i<8;i++){
+        if(MoveFileExW(tmp.c_str(),p.c_str(),replace?MOVEFILE_REPLACE_EXISTING:0))return;
+        if(GetLastError()!=ERROR_SHARING_VIOLATION)break;
+        Sleep(10);
+    }
+    // Cross-volume moves require staging alongside the explicit target for atomicity.
+    if(GetLastError()==ERROR_NOT_SAME_DEVICE && !inside(p,home())){
+        auto stagePath=p.parent_path()/token();
+        require(CopyFileW(tmp.c_str(),stagePath.c_str(),TRUE),"无法暂存 "+p.u8string());
+        try{
+            if(verify)verify();
+            require(MoveFileExW(stagePath.c_str(),p.c_str(),replace?MOVEFILE_REPLACE_EXISTING:0),"无法替换 "+p.u8string());
+        }catch(...){DeleteFileW(stagePath.c_str());throw;}
+        DeleteFileW(tmp.c_str());return;
+    }
+    throw std::runtime_error("原子写入失败 "+p.u8string()+" Win32 "+std::to_string(GetLastError()));
+}
+wstring quote(const wstring& arg){
+    wstring s=L"\"";size_t n=0;
+    for(auto c:arg){
+        if(c=='\\'){++n;continue;}
+        s.append(c=='"'?2*n+1:n,'\\');n=0;s+=c;
+    }
+    return s+wstring(2*n,'\\')+L'"';
+}
+wstring environment(){
+    Path g=checked(home()/"runtime/git"),h=data("shell"),t=data("tmp"),c=data("cache");
+    std::map<wstring,wstring> vars;
+    for(auto key:{L"SystemRoot",L"WINDIR",L"COMSPEC",L"PATHEXT",L"NUMBER_OF_PROCESSORS",L"PROCESSOR_ARCHITECTURE",L"USERNAME",L"ProgramFiles",L"ProgramFiles(x86)",L"VSINSTALLDIR",L"INCLUDE",L"LIB",L"LIBPATH",L"VCINSTALLDIR"})
+        if(auto v=_wgetenv(key))vars[key]=v;
+    auto& path=vars[L"PATH"];
+    for(auto p:{g/"mingw64/bin",g/"usr/bin",g/"cmd"})path+=p.wstring()+L";";
+    std::wistringstream paths(_wgetenv(L"PATH")?_wgetenv(L"PATH"):L"");
+    for(wstring e;std::getline(paths,e,L';');){
+        std::error_code ec;
+        if(Path(e).is_absolute()&&!fs::exists(Path(e)/"git.exe",ec)&&!fs::exists(Path(e)/"bash.exe",ec))path+=e+L";";
+    }
+    path.pop_back();
+    vars[L"MSYSTEM"]=L"MINGW64";vars[L"LANG"]=L"C.UTF-8";
+    vars[L"HOME"]=vars[L"USERPROFILE"]=h;
+    vars[L"XDG_CONFIG_HOME"]=vars[L"APPDATA"]=h/"config";
+    vars[L"XDG_DATA_HOME"]=h/"share";vars[L"XDG_STATE_HOME"]=h/"state";
+    vars[L"LOCALAPPDATA"]=vars[L"XDG_CACHE_HOME"]=c;
+    vars[L"HISTFILE"]=h/".bash_history";
+    vars[L"GIT_CONFIG_GLOBAL"]=h/".gitconfig";
+    vars[L"GIT_CONFIG_NOSYSTEM"]=L"1";vars[L"GIT_TERMINAL_PROMPT"]=L"0";
+    vars[L"TMP"]=vars[L"TEMP"]=vars[L"TMPDIR"]=t;
+    vars[L"NPM_CONFIG_CACHE"]=c/"npm";vars[L"UV_CACHE_DIR"]=c/"uv";
+    vars[L"PIP_CACHE_DIR"]=c/"pip";vars[L"CARGO_HOME"]=c/"cargo";
+    vars[L"DOTNET_CLI_HOME"]=c/"dotnet";vars[L"PYTHONPYCACHEPREFIX"]=c/"pycache";
+    wstring block;
+    for(auto& kv:vars){block+=kv.first+L"="+kv.second;block+=L'\0';}return block;
+}
+struct Child {
+    Handle proc,job,in,out,err;
+    Child(Path cwd,vector<string> args,bool detached=false){
+        Path git=home()/"runtime/git",exe;
+        if(args.at(0)=="git")exe=checked(git/"mingw64/bin/git.exe");
+        else if(args[0]=="bash"){
+            exe=checked(git/"usr/bin/bash.exe");
+            args.insert(args.begin()+1,{"--noprofile","--norc"});
+        }else exe=fs::u8path(args[0]);
+        require(exe.is_absolute()&&fs::is_regular_file(exe),"缺少运行程序 "+exe.u8string());
+        auto cmd=quote(exe.wstring());
+        for(size_t i=1;i<args.size();++i){
+            require(args[i].find('\0')==string::npos,"命令含 NUL");cmd+=L" "+quote(fs::u8path(args[i]).wstring());
+        }
+        SECURITY_ATTRIBUTES sa{sizeof(sa),nullptr,TRUE};Handle r,w,e;
+        auto pipe=[&](Handle& a,Handle& b,Handle& parent){
+            require(CreatePipe(&a.h,&b.h,&sa,65536)&&SetHandleInformation(parent,HANDLE_FLAG_INHERIT,0),"创建管道失败");
+        };
+        pipe(r,in,in);pipe(out,w,out);pipe(err,e,err);
+        STARTUPINFOEXW si{};si.StartupInfo.cb=sizeof(si);si.StartupInfo.dwFlags=STARTF_USESTDHANDLES;
+        si.StartupInfo.hStdInput=r;si.StartupInfo.hStdOutput=w;si.StartupInfo.hStdError=e;
+        SIZE_T size=0;InitializeProcThreadAttributeList(nullptr,1,0,&size);
+        vector<char> buf(size);si.lpAttributeList=reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(buf.data());
+        require(InitializeProcThreadAttributeList(si.lpAttributeList,1,0,&size),"初始化管道失败");
+        HANDLE only[]={r,w,e};
+        auto env=environment();PROCESS_INFORMATION pi{};
+        bool ok=UpdateProcThreadAttribute(si.lpAttributeList,0,PROC_THREAD_ATTRIBUTE_HANDLE_LIST,only,sizeof only,nullptr,nullptr)
+          &&CreateProcessW(exe.c_str(),cmd.data(),nullptr,nullptr,TRUE,CREATE_SUSPENDED|CREATE_UNICODE_ENVIRONMENT|
+              EXTENDED_STARTUPINFO_PRESENT|CREATE_NO_WINDOW,env.data(),cwd.c_str(),&si.StartupInfo,&pi);
+        auto error=GetLastError();DeleteProcThreadAttributeList(si.lpAttributeList);
+        require(ok,"启动失败 "+exe.u8string()+" Win32 "+std::to_string(error));
+        proc.reset(pi.hProcess);Handle thread(pi.hThread);
+        if(!detached){
+            job.reset(CreateJobObjectW(nullptr,nullptr));
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+            limits.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if(!SetInformationJobObject(job,JobObjectExtendedLimitInformation,&limits,sizeof limits)||!AssignProcessToJobObject(job,proc)){
+                TerminateProcess(proc,1);throw std::runtime_error("进程树绑定失败");
+            }
+        }
+        if(ResumeThread(thread)==DWORD(-1)){TerminateProcess(proc,1);throw std::runtime_error("启动进程失败");}
+    }
+    bool finished(){return WaitForSingleObject(proc,0)==WAIT_OBJECT_0;}
+    int code(){DWORD n=0;GetExitCodeProcess(proc,&n);return int(n);}
+    void send(const string&s){
+        DWORD n;require(WriteFile(in,s.data(),DWORD(s.size()),&n,nullptr)&&n==s.size(),"管道已关闭");
+    }
+    static void drain(HANDLE h,string& dest,size_t limit=4194304){
+        char buf[16384];DWORD n;
+        for(int i=0;i<256&&PeekNamedPipe(h,nullptr,0,nullptr,&n,nullptr)&&n;++i){
+            if(!ReadFile(h,buf,std::min<DWORD>(n,sizeof buf),&n,nullptr)||!n)break;
+            if(dest.size()<limit)dest.append(buf,std::min<size_t>(n,limit-dest.size()));
+        }
+    }
+};
+}
+void initData(){
+    for(auto dir:{"config","credentials","projects","sessions","skills","versions","jobs","shell","logs","cache","tmp"})
+        fs::create_directories(data(dir));
+    for(auto& entry:fs::recursive_directory_iterator(data(""))){
+        auto a=GetFileAttributesW(entry.path().c_str());
+        if(a&FILE_ATTRIBUTE_REPARSE_POINT)throw std::runtime_error("数据目录禁止链接 "+entry.path().u8string());
+    }
+    publish(data("tmp/write-check"),"ok");
+}
+ProcResult process(const Path& cwd,const vector<string>& args,string input,int timeoutMs){
+    Child p(cwd,args);
+    auto start=GetTickCount64();
+    std::thread writer([&]{try{if(!input.empty())p.send(input);}catch(...){}p.in.reset();});
+    ProcResult r{};
+    for(;;){
+        Child::drain(p.out,r.out);Child::drain(p.err,r.err);
+        if(p.finished()){r.code=p.code();break;}
+        if(timeoutMs>0&&GetTickCount64()-start>=ULONGLONG(timeoutMs)){r.code=-1;break;}
+        Sleep(8);
+    }
+    p.job.reset();writer.join();Child::drain(p.out,r.out);Child::drain(p.err,r.err);return r;
+}
+
+Path projectRoot(const Path&cwd){
+    auto start=fs::canonical(cwd);
+    require(fs::is_directory(start),"无效工作目录 "+cwd.u8string());
+    for(auto p=start;;p=p.parent_path()){
+        if(fs::exists(p/".git"))return p;
+        if(p==p.parent_path())return start;
+    }
+}
+namespace {
+string version(const string&s){
+    unsigned char digest[32];
+    BCRYPT_ALG_HANDLE alg;
+    require(BCryptOpenAlgorithmProvider(&alg,BCRYPT_SHA256_ALGORITHM,nullptr,0)==0,"SHA256");
+    auto result=BCryptHash(alg,nullptr,0,(PUCHAR)s.data(),ULONG(s.size()),digest,sizeof digest);
+    BCryptCloseAlgorithmProvider(alg,0);require(result==0,"SHA256");
+    string v;for(auto c:digest){v+="0123456789abcdef"[c>>4];v+="0123456789abcdef"[c&15];}return v;
+}
+string asText(string s,const Path& p){
+    require(s.find('\0')==string::npos,"二进制或包含 NUL "+p.u8string());
+    require(s.empty()||MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,s.data(),int(s.size()),nullptr,0),"不是 UTF-8 "+p.u8string());
+    if(s.compare(0,3,"\xef\xbb\xbf")==0)s.erase(0,3);
+    return s;
+}
+bool enabled(const Context& c){return !c.safe&&c.state.value("trusted",true);}
+Path project(Context& c){return fs::u8path(c.state.at("project").get<string>());}
+string rules(Context& c,Path dir,bool initial=false){
+    vector<Path> dirs;
+    auto root=project(c);
+    if(inside(dir,root)){
+        for(auto d=dir;;d=d.parent_path()){
+            dirs.push_back(d);if(same(d,root))break;
+        }
+    }else dirs.push_back(dir);
+    dirs.push_back(home()/"data");
+    string all;json found=json::object();
+    for(auto it=dirs.rbegin();it!=dirs.rend();++it){
+        auto a=*it/"AGENTS.md",b=*it/"AGENT.md";
+        if(!fs::exists(a))a=b;
+        else if(fs::exists(b))all+="忽略同级 "+b.u8string()+"\n";
+        string content;
+        if(fs::exists(a)){
+            require(inside(fs::canonical(a),*it),"规则路径越界 "+a.u8string());
+            content="\n["+a.u8string()+" 仅适用于该目录树]\n"+asText(load(a,65536),a)+"\n";
+            all+=content;
+        }
+        found[it->u8string()]=version(content);
+    }
+    auto& known=c.state["ruleHashes"];
+    bool changed=false;
+    for(auto& kv:found.items()){
+        if(known.contains(kv.key())?known[kv.key()]!=kv.value():kv.value()!=version(""))changed=true;
+        known[kv.key()]=kv.value();
+    }
+    require(initial||!changed,"请按目标规则重新规划，再重试\n"+all);return all;
+}
+int number(const json& a,string key,int fallback,int lo=0,int hi=INT_MAX){
+    if(!a.contains(key))return fallback;
+    auto& v=a.at(key);require(v.is_number_integer()&&v>=lo&&v<=hi&&(!v.is_number_unsigned()||v.get<uint64_t>()<=uint64_t(hi)),key+" 整数范围 "+std::to_string(lo)+".."+std::to_string(hi));
+    return v.get<int>();
+}
+string field(const json&a,string key){
+    require(a.contains(key)&&a.at(key).is_string()&&!a.at(key).get_ref<const string&>().empty(),key+" 必须是非空字符串");
+    string v=a.at(key);require(v.find('\0')==string::npos,key+" 含 NUL");return v;
+}
+void keys(const json&a,vector<string> valid){
+    require(a.is_object(),"参数应为对象");
+    for(auto& kv:a.items())require(std::find(valid.begin(),valid.end(),kv.key())!=valid.end(),"无效字段 "+kv.key());
+}
+bool under(const Path&p,const json& paths){
+    for(auto& v:paths)if(inside(p,fs::weakly_canonical(fs::u8path(v.get<string>()))))return true;
+    return false;
+}
+Path target(Context& c,string name,bool writing){
+    auto raw=fs::u8path(name);
+    require(!raw.has_root_name()||raw.is_absolute(),"禁止驱动器相对路径");
+    for(auto& part:raw.relative_path()){
+        auto s=part.u8string();
+        require(s=="."||s==".."||s.empty()||(s.find(':')==string::npos&&s.back()!='.'&&s.back()!=' '),"非法路径段 "+s);
+    }
+    auto path=fs::weakly_canonical(c.cwd/raw);
+    bool draft=under(path,c.state.value("drafts",json::array()));
+    require(inside(path,c.child?c.cwd:project(c))||draft,"超出允许目录 "+path.u8string());
+    if(inside(path,home()))require(draft||(c.child&&inside(c.cwd,data("drafts"))),"禁止访问本体");
+    if(writing){
+        require(!c.child||under(path,c.state.value("writePaths",json::array())),"超出子任务写入范围");
+        require(!busyPath(c,path),"其他任务正在修改 "+path.u8string());
+        require(!*c.cancel,"任务已取消");
+    }
+    return path;
+}
+std::mutex writeLock;
+json files(Context&c,string name,const json&a){
+    bool read=name=="read",edit=name=="edit";
+    if(read)keys(a,{"path","offset","limit","encoding"});
+    else if(edit)keys(a,{"path","changes","expectedVersion"});
+    else keys(a,{"path","content","mode","expectedVersion"});
+    std::lock_guard guard(writeLock);
+    auto raw=field(a,"path");auto p=target(c,raw,!read);
+    rules(c,p.parent_path());
+    bool exists=fs::exists(p);
+    auto mode=edit?string("replace"):a.value("mode","create");
+    require(mode=="create"||mode=="replace","mode 应为 create 或 replace");
+    if(!read&&mode=="create")require(!exists&&!a.contains("expectedVersion"),"文件已存在或 create 不接受版本");
+    else require(exists,"不存在 "+p.u8string());
+    string old=exists?load(p):"",s=asText(old,p);
+    auto v=version(old);bool bom=old!=s,crlf=s.find("\r\n")!=string::npos;
+    auto& seen=c.state["readVersions"][p.u8string()];
+    if(read){
+        require(a.value("encoding","utf-8")=="utf-8","仅支持 utf-8");
+        int offset=number(a,"offset",1,1),limit=number(a,"limit",200,1,2000);
+        int line=1;size_t start=0;
+        while(line<offset&&start<s.size()){
+            auto pos=s.find('\n',start);start=pos==string::npos?s.size():pos+1;++line;
+        }
+        size_t end=start;
+        while(end<s.size()&&line-offset<limit){
+            auto pos=s.find('\n',end);auto next=pos==string::npos?s.size():pos+1;
+            if(next-start>131072){require(end!=start,"单行超出 128 KiB");break;}
+            end=next;++line;
+        }
+        seen=v;
+        return {{"ok",true},{"path",p.u8string()},{"version",v},{"encoding","utf-8"},{"bom",bom},{"newline",crlf?"CRLF":"LF"},
+                {"start",offset},{"end",line-1},{"content",s.substr(start,end-start)},{"nextOffset",end<s.size()?json(line):json(nullptr)}};
+    }
+    if(exists)require(field(a,"expectedVersion")==v&&seen==v,"版本冲突，请重读 "+p.u8string());
+    string next;
+    if(edit){
+        struct Span {size_t len;string text;};
+        std::map<size_t,Span,std::greater<size_t>> spans;
+        auto& changes=a.at("changes");
+        require(changes.is_array()&&!changes.empty(),"changes 不能为空");
+        for(auto& change:changes){
+            keys(change,{"oldText","newText"});
+            auto text=field(change,"oldText"),replacement=change.at("newText").get<string>();
+            auto pos=s.find(text);
+            require(pos!=string::npos&&s.find(text,pos+1)==string::npos,"oldText 未唯一匹配");
+            if(crlf)for(size_t i=0;i<replacement.size();++i)
+                if(replacement[i]=='\n'&&(i==0||replacement[i-1]!='\r'))replacement.insert(i++,1,'\r');
+            require(spans.emplace(pos,Span{text.size(),replacement}).second,"替换重叠");
+        }
+        size_t last=s.size();
+        for(auto& kv:spans){
+            require(kv.first+kv.second.len<=last,"替换重叠");last=kv.first;
+            s.replace(last,kv.second.len,kv.second.text);
+        }
+        if(bom)next="\xef\xbb\xbf";next+=s;
+    }else next=a.at("content").get<string>();
+    require(next.size()<=16777216,"超出文件工具上限");asText(next,p);
+    fs::create_directories(p.parent_path());
+    publish(p,next,exists,[&]{
+        require(same(target(c,raw,true),p),"路径已改变");rules(c,p.parent_path());
+        require(!exists||load(p)==old,"提交前版本发生变化 "+p.u8string());
+    });
+    seen=version(next);
+    string diff=p.u8string()+"\n- "+old.substr(0,2048)+"\n+ "+next.substr(0,2048);
+    c.state["diff"].push_back(diff);
+    return {{"ok",true},{"path",p.u8string()},{"bytes",next.size()},{"mode",mode},{"version",seen},{"diffRef",c.state["diff"].size()}};
+}
+json web(Context& c,string name,const json&a){
+    if(name=="websearch"){
+        keys(a,{"query","count"});
+        auto r=webPost(c,"/v1/tools/search",{{"query",field(a,"query")},{"count",number(a,"count",5,1,10)},{"need_content",false}});
+        json results=json::array(),seen=json::object();
+        for(auto& v:r.at("results")){
+            string url=field(v,"url");if(!seen.contains(url))results.push_back(v);seen[url]=true;
+        }
+        return {{"ok",true},{"results",results}};
+    }
+    keys(a,{"url","offset","limit"});
+    auto url=field(a,"url");
+    int off=number(a,"offset",0),limit=number(a,"limit",12000,1,64000);
+    require(url.rfind("https://",0)==0||url.rfind("http://",0)==0,"需要公开网页 URL");
+    auto& cache=c.state["fetch"];
+    if(!cache.contains(url)){
+        if(cache.size()>=4)cache.clear();
+        auto r=webPost(c,"/v1/tools/fetch",{{"url",url}});
+        require(r.at("content").is_string(),"抓取响应缺少 content");cache[url]=r;
+    }
+    auto& page=cache[url];auto& s=page["content"].get_ref<const string&>();
+    auto boundary=[&](size_t i){while(i<s.size()&&(s[i]&192)==128)++i;return i;};
+    size_t pos=boundary(off),end=boundary(std::min(s.size(),pos+limit));
+    require(pos<=s.size(),"offset 超界");
+    return {{"ok",true},{"url",url},{"title",page.value("title","")},{"content",s.substr(pos,end-pos)},{"nextOffset",end<s.size()?json(end):json(nullptr)}};
+}
+}
+void initRuntime(Context&c){
+    c.cwd=fs::canonical(c.cwd);if(!c.child||!c.state.contains("project"))c.state["project"]=projectRoot(c.cwd).u8string();
+    c.rules=enabled(c)?rules(c,c.cwd,true):"";
+}
+
+
+namespace {
+struct Control {
+    volatile LONG owner,keep,stop,timeout,bg;
+    ULONGLONG created;
+};
+ULONGLONG birth(HANDLE p){
+    FILETIME t,e,k,u;require(GetProcessTimes(p,&t,&e,&k,&u),"无法核验时间");
+    return (ULONGLONG(t.dwHighDateTime)<<32)|t.dwLowDateTime;
+}
+struct Channel {
+    Handle h;Control* ptr=nullptr;
+    Channel(string id,bool create=false){
+        auto n=L"Local\\Nil"+fs::u8path(version(home().u8string()+id)).wstring();
+        if(create){
+            h.reset(CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,sizeof(Control),n.c_str()));
+            require(h&&GetLastError()!=ERROR_ALREADY_EXISTS,"重复任务");
+        }else h.reset(OpenFileMappingW(FILE_MAP_WRITE,FALSE,n.c_str()));
+        if(h)ptr=(Control*)MapViewOfFile(h,FILE_MAP_WRITE,0,0,sizeof(Control));
+        if(create)require(ptr,"任务通道失败");
+    }
+    ~Channel(){if(ptr)UnmapViewOfFile(ptr);}
+};
+Path record(string id,string ext=".json"){
+    require(id.size()==25&&id[0]=='J'&&id.find_first_not_of("0123456789abcdef",1)==string::npos,"无效任务编号");
+    return data(Path("jobs")/(id+ext));
+}
+string stringify(const json&j){return j.dump(-1,' ',false,json::error_handler_t::replace);}
+json status(string id){
+    auto j=json::parse(load(record(id)));
+    require(j.at("jobId")==id,"任务记录不匹配");return j;
+}
+bool live(const json& j,Control* p){
+    if(!p)return false;
+    Handle h(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE,FALSE,j.at("watchPid").get<DWORD>()));
+    return h&&WaitForSingleObject(h,0)==WAIT_TIMEOUT&&birth(h)==j.at("watchStart").get<ULONGLONG>()&&
+        same(imagePath(h),imagePath())&&p->created==birth(h);
+}
+string shellQuote(string s){
+    string q="'";for(char c:s)if(c=='\'')q+="'\\''";else q+=c;return q+"'";
+}
+struct Log {
+    Path file;size_t size=0;
+    void poll(HANDLE h){
+        string s;Child::drain(h,s);if(s.empty())return;
+        if(size<4194304){
+            std::ofstream f(checked(file),std::ios::binary|std::ios::app);
+            f.write(s.data(),std::min<size_t>(4194304-size,s.size()));
+            require(bool(f),"日志写入失败 "+file.u8string());
+        }
+        size+=s.size();
+    }
+};
+}
+int watchJob(string id){
+    json j;
+    try{
+        record(id);
+        string request;char buffer[4096];DWORD n;
+        while(ReadFile(GetStdHandle(STD_INPUT_HANDLE),buffer,sizeof buffer,&n,nullptr)&&n){
+            request.append(buffer,n);require(request.size()<=65536,"启动参数过大");
+        }
+        j=json::parse(request);
+        require(j.at("jobId")==id&&!fs::exists(record(id)),"非法启动");
+        Channel channel(id,true);auto& ctl=*channel.ptr;
+        ctl.created=birth(GetCurrentProcess());
+        ctl.owner=j.at("owner").get<LONG>();
+        Handle owner(OpenProcess(SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,FALSE,ctl.owner));
+        require(owner&&birth(owner)==j.at("ownerStart").get<ULONGLONG>()&&same(imagePath(owner),imagePath()),"所有者不存在");
+        bool named=!j.at("terminal").get<string>().empty();
+        auto args=vector<string>{"bash"};
+        if(!named){args.push_back("-c");args.push_back(j.at("command"));}
+        Child child(fs::u8path(j.at("cwd").get<string>()),args);
+        if(!named)child.in.reset();
+        for(;;){
+            auto current=j.at("jobId").get<string>();
+            auto start=GetTickCount64();
+            ctl.timeout=j.at("timeoutMs").get<LONG>();ctl.bg=j.at("background").get<bool>();
+            j.update(json{{"state","running"},{"watchPid",GetCurrentProcessId()},{"watchStart",ctl.created},
+                     {"started",start},{"exitCode",nullptr},{"log",record(current,".out").filename().u8string()}});
+            auto done=record(current,".done");
+            if(named){
+                string command=j.at("command");
+                child.send("builtin eval "+shellQuote(command)+" </dev/null\n__nil_rc=$?\n"
+                    "builtin printf '%s\\n%s\\n' \"$__nil_rc\" \"$(builtin pwd -W)\" >"+shellQuote(done.generic_u8string())+"\n");
+            }
+            Log out{record(current,".out")},err{record(current,".err")};
+            string state="running";int code=0;bool terminalAlive=false;
+            auto save=[&]{
+                j["state"]=state;j["elapsedMs"]=GetTickCount64()-start;j["timeoutMs"]=LONG(ctl.timeout);
+                j["keep"]=bool(ctl.keep);j["background"]=bool(ctl.bg);
+                j["truncated"]=out.size>4194304||err.size>4194304;
+                publish(record(current),stringify(j));
+            };
+            save();
+            for(;;){
+                out.poll(child.out);err.poll(child.err);
+                if(ctl.owner){
+                    if(!owner)owner.reset(OpenProcess(SYNCHRONIZE,FALSE,ctl.owner));
+                    if(!owner||WaitForSingleObject(owner,0)!=WAIT_TIMEOUT){
+                        owner.reset();InterlockedExchange(&ctl.owner,0);
+                    }
+                }
+                bool timed=ctl.timeout>0&&GetTickCount64()-start>=ULONG(ctl.timeout);
+                if(ctl.stop||(!ctl.owner&&!ctl.keep)||timed){
+                    child.in.reset();state="stopping";save();
+                    if(WaitForSingleObject(child.proc,120)==WAIT_TIMEOUT)TerminateJobObject(child.job,1);
+                    state=WaitForSingleObject(child.proc,1000)==WAIT_OBJECT_0?(timed?"timed_out":"cancelled"):"lost";
+                    break;
+                }
+                if(child.finished()){
+                    code=child.code();state=code?"failed":"succeeded";break;
+                }
+                if(named&&fs::exists(done)){
+                    std::ifstream f(done);string cwd;
+                    if((f>>code)&&std::getline(f>>std::ws,cwd)&&!f.eof()){
+                        j["terminalCwd"]=cwd;terminalAlive=true;state=code?"failed":"succeeded";break;
+                    }
+                }
+                Sleep(12);
+            }
+            out.poll(child.out);err.poll(child.err);
+            if(state=="succeeded"||state=="failed")j["exitCode"]=code;
+            if(named&&!terminalAlive)j["terminalReset"]=true;
+            save();
+            if(!terminalAlive)return 0;
+            auto next=record(id,".next");
+            while(!fs::exists(next)){
+                if(ctl.stop||child.finished()||WaitForSingleObject(owner,30)!=WAIT_TIMEOUT)return 0;
+            }
+            j=json::parse(load(next));fs::remove(next);
+        }
+    }catch(const std::exception& e){
+        if(j.is_object()&&j.contains("jobId"))try{
+            auto current=j["jobId"].get<string>();j["state"]="failed";j["error"]=e.what();publish(record(current),stringify(j));
+        }catch(...){}
+        return 1;
+    }
+}
+namespace {
+bool running(const json&j){return j["state"]=="running"||j["state"]=="stopping";}
+bool visible(Context& c,const json& j,bool local){
+    return j.at("project")==c.state["project"]&&(local||(!j.at("local").get<bool>()&&j.at("session")==c.session));
+}
+json jobs(Context&c,const json&a,bool local){
+    string op=field(a,"action"),id;int wait=0;
+    auto& terms=c.state["terminals"][c.session];
+    if(op=="list"){
+        keys(a,{"action"});json all=json::array();
+        for(auto& entry:fs::directory_iterator(data("jobs"))){
+            if(entry.path().extension()!=".json")continue;
+            try{
+                auto j=status(entry.path().stem().u8string());
+                if(visible(c,j,local)){
+                    if(running(j)){
+                        Channel ch(j["channel"].get<string>());
+                        if(!live(j,ch.ptr))j["state"]="lost";
+                        else{j["keep"]=bool(ch.ptr->keep);j["elapsedMs"]=GetTickCount64()-j.at("started").get<ULONGLONG>();}
+                    }
+                    all.push_back(j);
+                }
+            }catch(...){}
+        }
+        return {{"ok",true},{"jobs",all}};
+    }
+    if(op=="run"){
+        keys(a,{"action","command","terminal","cwd","background","timeoutMs","waitMs"});
+        string cmd=field(a,"command");require(cmd.size()<=24000,"命令过长");
+        string term=a.contains("terminal")?field(a,"terminal"):"";
+        require(term.empty()||!a.contains("cwd"),"具名终端不能指定 cwd");
+        bool bg=a.value("background",false);
+        wait=number(a,"waitMs",bg?0:10000);
+        int timeout=number(a,"timeoutMs",300000);
+        require(timeout||bg,"无时限需要 background=true");
+        Path cwd=a.contains("cwd")?target(c,field(a,"cwd"),false):c.cwd;
+        string channel=id=token();
+        if(!term.empty()){
+            require(terms.contains(term),"请先 /terminal new "+term);
+            string last=terms.at(term);
+            if(!last.empty()){
+                auto prior=status(last);channel=prior.at("channel");
+                require(!running(prior),"终端忙");
+                require(prior.contains("terminalCwd"),"终端已退出，请 reset");cwd=fs::u8path(prior.at("terminalCwd").get<string>());
+            }
+        }
+        require(fs::is_directory(cwd),"cwd 无效");rules(c,fs::canonical(cwd));
+        json j={{"jobId",id},{"channel",channel},{"command",cmd},{"cwd",cwd.u8string()},{"session",c.session},{"local",local},
+                {"terminal",term},{"project",c.state["project"]},{"timeoutMs",timeout},{"background",bg},
+                {"owner",GetCurrentProcessId()},{"ownerStart",birth(GetCurrentProcess())}};
+        if(channel==id){
+            Child watch(home(),{imagePath().u8string(),"--nil-watch",id},true);
+            watch.send(j.dump());watch.in.reset();
+            for(int i=0;i<500&&!fs::exists(record(id))&&!watch.finished();++i)Sleep(10);
+        }else{
+            Channel ch(channel);require(live(status(terms.at(term).get<string>()),ch.ptr),"终端失联，请 reset");
+            publish(record(channel,".next"),j.dump(),false);
+            for(int i=0;i<500&&!fs::exists(record(id));++i)Sleep(10);
+        }
+        if(!term.empty())terms[term]=id;
+    }else{
+        id=field(a,"jobId");
+        if(op=="wait"||op=="output"){
+            if(op=="wait"){keys(a,{"action","jobId","cursor","limit","waitMs"});wait=number(a,"waitMs",30000);}
+            else keys(a,{"action","jobId","cursor","limit"});
+        }else if(local&&op=="timeout")keys(a,{"action","jobId","timeoutMs"});
+        else keys(a,{"action","jobId"});
+    }
+    auto j=status(id);require(visible(c,j,local),"任务不可见");
+    Channel ch(j.at("channel").get<string>());auto ctl=ch.ptr;
+    if(running(j)&&!live(j,ctl))j["state"]="lost";
+    if(op!="run"&&op!="wait"&&op!="output"&&op!="status"){
+        require(running(j),"任务已结束或失联");
+        auto me=LONG(GetCurrentProcessId());
+        if(local&&op=="attach"){
+            require(ctl->keep,"仅可接管保留任务");
+            InterlockedCompareExchange(&ctl->owner,me,0);
+        }
+        require(ctl->owner==me,"任务由其他窗口控制或尚未接管");
+        if(op=="stop"){ctl->stop=1;wait=2500;}
+        else if(op=="background")ctl->bg=1;
+        else if(local&&op=="timeout")ctl->timeout=number(a,"timeoutMs",300000);
+        else if(local&&(op=="keep"||op=="unkeep")){
+            require(j["terminal"]=="","具名终端不能保留");ctl->keep=op=="keep";
+        }else require(local&&op=="attach","未知 action");
+    }
+    auto start=GetTickCount64();
+    while(running(j)&&GetTickCount64()-start<ULONG(wait)&&!*c.cancel){
+        if(op=="run"&&ctl->bg)break;
+        Sleep(25);j=status(id);
+        if(running(j)&&!live(j,ctl)){j=status(id);if(running(j))j["state"]="lost";}
+    }
+    if(running(j)){
+        if(op=="run")ctl->bg=1;
+        j["keep"]=bool(ctl->keep);j["background"]=bool(ctl->bg);j["timeoutMs"]=LONG(ctl->timeout);
+        j["elapsedMs"]=GetTickCount64()-j.at("started").get<ULONGLONG>();
+    }
+
+    constexpr uint64_t radix=1ull<<23;
+    require(!a.contains("cursor")||a.at("cursor").is_number_integer(),"cursor 必须是整数");
+    uint64_t cursor=a.value("cursor",uint64_t(0));
+    require(cursor<radix*radix,"无效 cursor");
+    int limit=number(a,"limit",8192,1,65536);
+    for(string stream:{"out","err"}){
+        std::ifstream f(record(id,"."+stream),std::ios::binary);
+        auto scale=stream=="out"?1ull:radix;
+        string s(limit,'\0');f.seekg((cursor/scale)%radix);f.read(s.data(),limit);s.resize(size_t(f.gcount()));
+        cursor+=scale*s.size();j["std"+stream]=s;
+    }
+    j["nextCursor"]=cursor;j["ok"]=true;
+    return json::parse(stringify(j));
+}
+}
+
+
+json runtimeTools(Context& c){
+    auto tools=json::array();
+    if(!enabled(c))return tools;
+    auto add=[&](string name,string desc,vector<string> fields,vector<string> required){
+        json props=json::object();
+        for(string k:fields){
+            string type=k=="background"?"boolean":k=="changes"?"array":
+                (k=="offset"||k=="limit"||k=="count"||k=="waitMs"||k=="timeoutMs"||k=="cursor")?"integer":"string";
+            props[k]={{"type",type}};
+            if(k=="changes")props[k]["items"]={{"type","object"},{"required",{"oldText","newText"}},
+                {"properties",{{"oldText",{{"type","string"}}},{"newText",{{"type","string"}}}}},{"additionalProperties",false}};
+        }
+        tools.push_back({{"name",name},{"description",desc},{"input_schema",{{"type","object"},{"properties",props},
+            {"additionalProperties",false},{"required",required}}}});
+    };
+    add("read","Read utf-8. offset is 1-based line, limit in lines. Save version.",{"path","encoding","offset","limit"},{"path"});
+    add("edit","Apply unique non-overlapping oldText/newText replacements on a read version.",{"path","changes","expectedVersion"},{"path","changes","expectedVersion"});
+    add("write","Create by default. To replace read first and pass mode=replace and expectedVersion.",{"path","content","mode","expectedVersion"},{"path","content"});
+    add("bash","run(command,cwd?,terminal?,background?,timeoutMs?,waitMs?), list, status/stop/background(jobId), wait/output(jobId,cursor?,limit?). waitMs does not cancel. Check target rules before cross-directory writes.",
+        {"action","command","cwd","terminal","background","waitMs","timeoutMs","jobId","cursor","limit"},{"action"});
+    add("websearch","DeepSeek public search, count 1 to 10. No private data.",{"query","count"},{"query"});
+    add("webfetch","Fetch public URL as Markdown. Continue with nextOffset (byte).",{"url","offset","limit"},{"url"});
+    return tools;
+}
+json runtimeCall(Context&c,const string&name,const json&a){
+    require(enabled(c),"工作工具未启用");
+    if(c.child){
+        auto& allowed=c.state.at("tools");
+        require(std::find(allowed.begin(),allowed.end(),name)!=allowed.end(),"子任务无此权限");
+    }
+    if(name=="read"||name=="edit"||name=="write")return files(c,name,a);
+    if(name=="bash")return jobs(c,a,false);
+    require(name=="websearch"||name=="webfetch","未知工作工具");
+    return web(c,name,a);
+}
+bool runtimeCommand(Context&c,const string&line){
+    std::istringstream is(line);string cmd,action,id;
+    is>>cmd;
+    if(cmd=="/pwd"){
+        c.emit("cwd "+c.cwd.u8string()+"\nproject "+project(c).u8string()+"\ndata "+data("").u8string()+"\n");return true;
+    }
+    bool bang=!line.empty()&&line[0]=='!';
+    if(!bang&&cmd!="/jobs"&&cmd!="/terminal"&&cmd!="/rules"&&cmd!="/reload"&&cmd!="/diff")return false;
+    require(enabled(c)&&!c.child,"工作工具未启用");
+    is>>action;
+    if(cmd=="/rules"||cmd=="/reload"){
+        if(action=="init"&&!fs::exists(c.cwd/"AGENT.md")&&!fs::exists(c.cwd/"AGENTS.md"))
+            files(c,"write",{{"path","AGENTS.md"},{"content","# 项目规则\n"}});
+        initRuntime(c);c.emit(c.rules+"\n");return true;
+    }
+    if(cmd=="/diff"){
+        for(auto& diff:c.state["diff"])c.emit(diff.get<string>()+"\n");return true;
+    }
+    auto& terms=c.state["terminals"][c.session];
+    if(cmd=="/terminal"){
+        is>>id;
+        if(action.empty()||action=="list"){
+            for(auto& kv:terms.items()){
+                auto s=kv.value().get<string>();
+                c.emit(kv.key()+" "+(s.empty()?c.cwd.u8string():stringify(status(s)))+"\n");
+            }
+        }else if(action=="new"){
+            require(!id.empty()&&!terms.contains(id),"终端名缺失或已存在");terms[id]="";
+        }else{
+            require(terms.contains(id),"没有此终端");
+            if(action=="use")c.state["activeTerminal"][c.session]=id;
+            else{
+                require(action=="reset"||action=="close","未知操作");
+                if(terms[id]!=""){
+                    auto j=status(terms[id].get<string>());Channel ch(j.at("channel"));
+                    if(live(j,ch.ptr)&&ch.ptr->owner==LONG(GetCurrentProcessId()))ch.ptr->stop=1;
+                }
+                if(action=="close"){
+                    terms.erase(id);if(c.state["activeTerminal"][c.session]==id)c.state["activeTerminal"].erase(c.session);
+                }else terms[id]="";
+            }
+        }
+        return true;
+    }
+    auto seconds=[&]{
+        long long n;require(bool(is>>n)&&n>=0&&n<=INT_MAX/1000&&(is.eof()||isspace((unsigned char)is.peek())),"超时需整秒");
+        return int(n*1000);
+    };
+    json a;
+    if(bang){
+        a={{"action","run"},{"command",line.substr(1)}};
+        if(c.state["activeTerminal"].contains(c.session))a["terminal"]=c.state["activeTerminal"][c.session];
+    }else if(action=="run"){
+        a={{"action","run"}};
+        string flag;
+        while(is>>flag&&flag!="--"){
+            if(flag=="--timeout")a["timeoutMs"]=seconds();
+            else if(flag=="--background")a["background"]=true;
+            else throw std::runtime_error("用法 /jobs run [--background] [--timeout 秒] -- command");
+        }
+        string command;std::getline(is>>std::ws,command);a["command"]=command;
+    }else if(action.empty()||action=="list")a={{"action","list"}};
+    else{
+        is>>id;
+        if(action=="timeout")a["timeoutMs"]=seconds();
+        if(action=="logs")action="output";if(action=="fg")action="wait";if(action=="bg")action="background";
+        a["action"]=action;a["jobId"]=id;
+        if(action=="output"){uint64_t cursor;if(is>>cursor)a["cursor"]=cursor;}
+    }
+    c.emit(stringify(jobs(c,a,true))+"\n");return true;
+}
+}
+

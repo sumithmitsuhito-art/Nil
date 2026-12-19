@@ -1,0 +1,72 @@
+# Nil
+
+Windows x64 上使用 DeepSeek 的原生 C++ 命令行 Agent。当前为 0.1.0 开发版，使用行式交互。先看[实现进度与限制](docs/Nil-Status.md)，产品目标见[需求文档](docs/Nil-PRD.md)。
+
+## 从项目目录启动
+
+示例构建目录为 `build\Nil\`。在你要处理的项目目录打开终端，运行下列路径。路径包含空格时请按当前终端的语法引用。
+
+```text
+D:\Tools\Nil\nil.exe
+```
+
+1. 输入 `/pwd`、`/rules` 确认当前目录与规则。先检查项目，再决定是否用 `/permissions trust` 信任。信任后程序可按当前用户的权限直接执行工具。
+2. 输入 `/auth`，按提示输入官方 API Key。密钥仅在本次运行使用，可用 `/auth clear` 清除。也可临时从进程环境传入 `DEEPSEEK_API_KEY`。不要把密钥作为聊天消息发送。
+3. 用 `/model` 和 `/thinking` 查看或设置模型与思考强度。默认 `deepseek-v4-pro` 和 `high`。例如 `/model deepseek-flash`、`/thinking off`。可用能力以实际账户和接口为准。
+4. 输入任务。发给模型的对话、相关规则和工具结果将离开本机。联网搜索与抓取也会将查询或 URL 发送给 DeepSeek。仅在允许发送这些内容时使用。
+5. 用 `/session` 看当前会话，`/quit` 退出。下次在相同目录给启动命令加 `--continue`。更多参数见 `nil.exe --help`。
+
+程序目录内的 `runtime\git\` 和 `nil.exe` 要一起保留。运行后会产生 `data\`，它可能包含敏感的历史、代码片段和命令日志。迁移时先停止在运行的任务并退出，再复制整个目录。不要只复制 exe。
+
+### 不用 API Key 的本地操作
+
+| 需求 | 操作 |
+|---|---|
+| 检查本体环境 | 启动命令后加 `doctor`，查看随附 Git 与 Bash 是否可用 |
+| 安全启动 | 启动参数 `--safe` 关闭 Skill 自动加载。它不提供系统沙箱 |
+| 运行本地命令 | 在已信任的测试项目中输入 `!git status --short` |
+| 运行后台任务 | `/jobs run --background --timeout 20 -- sleep 10`，示例里的时限单位是秒 |
+| 保留、接管、停止 | `/jobs keep <ID>`、`/jobs attach <ID>`、`/jobs stop <ID>`。保留仅针对选定的命令 |
+| 复用 Bash 环境 | `/terminal new build`、`/terminal use build`、`/terminal reset build`、`/terminal close build`。支持保留目录与变量，交互式全屏应用不在本轮范围内 |
+
+### 控制子 Agent
+
+`/agents` 查看任务。可用 `/agents settings {"enabled":true,"parallel":2,"timeoutMs":300000,"tokenBudget":30000}` 调整设置。子任务使用同一 DeepSeek 账户，实际运行会额外消耗额度。用 `/agents settings {"enabled":false}` 关闭委派。还可通过 `/agents status <ID>`、`/agents wait <ID>`、`/agents cancel <ID>` 查询、等待和停止。
+
+## 本地构建
+
+使用 CMake、Visual Studio 2022 的 C++ 桌面开发工具、Windows SDK，以及一份用于准备独立运行目录的 Git for Windows。本机构建使用 `C:\Program Files\Git`。运行时使用随附副本。在仓库根目录执行以下命令。
+
+```text
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DNIL_TESTS=ON
+cmake --build build --config Release
+ctest --test-dir build -C Release --output-on-failure
+```
+
+构建产物在 `build\Release\`。本机的 `build\Nil\` 是这次合并时单独整理的可运行副本，重新编译后不会自动同步。
+
+## 自己管理 Skill
+
+在交互界面用 `/skills` 查看列表。以 `daily-review` 为例，下面是一条从创建到试用的路径。
+
+1. 输入 `/skills new daily-review`，在提示的候选目录填写 `SKILL.md`。修改已有版本时用 `/skills edit daily-review`。
+2. 用 `/skills check daily-review` 检查清单，`/skills diff daily-review` 查看差异。有自测的可信工具可用 `/skills test daily-review`。
+3. 用 `/skills apply daily-review` 应用候选版本，`/skills load daily-review` 加载，`/skills inspect daily-review` 确认当前状态。
+4. 用 `/skill daily-review` 预览提示词。想以后自动加载，可用 `/skills pin daily-review P0`。恢复自动分级用 `/skills auto daily-review`。
+5. 版本有问题时先看 `/skills history daily-review`，再用 `/skills rollback daily-review <完整提交号>`。暂时不用可 `unload`，禁止自动启用可 `disable`。
+
+### 更多管理动作
+
+| 操作 | 入口 |
+|---|---|
+| 从本地导入 | `/skills import <目录>`，按内容导入，不复制原有 Git 历史 |
+| 更换作用域 | `/skills scope <id> project` 或 `global` |
+| 固定、解锁版本 | `/skills lock <id>`、`/skills unlock <id>` |
+| 手动调用已加载的工具 | `/skills call <工具名> <JSON参数>` |
+| 调整自动创建、改版和保存 | `/skills settings create off`、`/skills settings update off`、`/skills settings persist off`，改用 `on` 恢复 |
+
+## 需求与验收
+
+- [核心需求](docs/Nil-PRD.md)
+- [日常使用场景与验收标准](docs/Nil-Daily.md)
+- [工具与提示词规格](docs/Nil-Prompts.md)

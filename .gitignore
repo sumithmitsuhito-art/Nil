@@ -1,0 +1,8 @@
+//本地项目参考
+/references
+/build*/
+/out/
+/data/
+/runtime/
+/.vs/
+/.local/
