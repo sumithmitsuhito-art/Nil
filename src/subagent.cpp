@@ -321,6 +321,7 @@ json agentCall(Context& c,json args,bool user){
                 "读取范围 "+reads.dump()+"。负责的写入范围 "+paths.dump()+"。参考 "+args.value("contextRefs",json::array()).dump()+
                 "。没有执行权限时只做静态检查。报告 summary、changedFiles、checks、openIssues 和证据，明确未运行项。"+extra}};
         if(a.role=="skill") ctx.state["drafts"]=paths;
+        ctx.display={};ctx.progress={};
         ctx.emit=[&a](string s){
             std::lock_guard guard(gate);
             if(a.events.size()<500) a.events.push_back(s.substr(0,4096));

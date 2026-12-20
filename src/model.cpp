@@ -21,13 +21,62 @@ struct HttpHandle {
     HttpHandle(const HttpHandle&)=delete;
 };
 struct Connection {
-    HttpHandle session{WinHttpOpen(L"Nil/0.1",WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,nullptr,nullptr,0)};
+    HttpHandle session{WinHttpOpen(L"Nil/0.3.0",WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,nullptr,nullptr,WINHTTP_FLAG_ASYNC)};
     HttpHandle host{WinHttpConnect(session.h,L"api.deepseek.com",443,0)};
 };
 
 static void check(BOOL ok) {
     if(!ok) throw runtime_error("DeepSeek 网络错误 "+std::to_string(GetLastError()));
 }
+
+// One outstanding operation per request. Keep callback state and buffers alive
+// until WinHTTP releases the request, including during cancellation.
+struct Transfer {
+    HANDLE ready=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+    HANDLE closed=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+    DWORD error=0,count=0;
+    char buf[8192]{};
+    bool registered=false;
+    static void CALLBACK notify(HINTERNET,DWORD_PTR context,DWORD status,void* info,DWORD size){
+        auto self=reinterpret_cast<Transfer*>(context);
+        if(!self)return;
+        if(status==WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING){
+            SetEvent(self->closed);
+            return;
+        }
+        if(status==WINHTTP_CALLBACK_STATUS_REQUEST_ERROR)
+            self->error=static_cast<WINHTTP_ASYNC_RESULT*>(info)->dwError;
+        else if(status==WINHTTP_CALLBACK_STATUS_READ_COMPLETE)self->count=size;
+        else if(status!=WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE&&
+                status!=WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE)return;
+        SetEvent(self->ready);
+    }
+    void attach(HINTERNET request){
+        check(ready&&closed);
+        auto ctx=reinterpret_cast<DWORD_PTR>(this);
+        check(WinHttpSetOption(request,WINHTTP_OPTION_CONTEXT_VALUE,&ctx,sizeof(ctx)));
+        check(WinHttpSetStatusCallback(request,notify,WINHTTP_CALLBACK_FLAG_HANDLES|
+            WINHTTP_CALLBACK_FLAG_SENDREQUEST_COMPLETE|WINHTTP_CALLBACK_FLAG_HEADERS_AVAILABLE|
+            WINHTTP_CALLBACK_FLAG_READ_COMPLETE|WINHTTP_CALLBACK_FLAG_REQUEST_ERROR,0)!=WINHTTP_INVALID_STATUS_CALLBACK);
+        registered=true;
+    }
+    void wait(Context& c,BOOL started){
+        check(started);
+        while(!*c.cancel){
+            DWORD rc=WaitForSingleObject(ready,50);
+            if(rc==WAIT_TIMEOUT)continue;
+            check(rc==WAIT_OBJECT_0);
+            if(error)throw runtime_error("DeepSeek 网络错误 "+std::to_string(error));
+            return;
+        }
+        throw runtime_error("已中止");
+    }
+    ~Transfer(){
+        if(registered)WaitForSingleObject(closed,INFINITE);
+        if(ready)CloseHandle(ready);
+        if(closed)CloseHandle(closed);
+    }
+};
 
 static void post(Context& c,const string& path,const json& payload,std::function<void(string)> receive){
     if(c.key.empty()||c.key.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ._-")!=string::npos)
@@ -39,12 +88,14 @@ static void post(Context& c,const string& path,const json& payload,std::function
     if(path=="/anthropic/v1/messages") header+="anthropic-version: 2023-06-01\r\nAccept: text/event-stream\r\n";
     for(int attempt=0;;++attempt){
         if(*c.cancel) throw runtime_error("已中止");
+        Transfer io; // req must close first
         HttpHandle req(WinHttpOpenRequest(pool.host.h,L"POST",std::wstring(path.begin(),path.end()).c_str(),nullptr,nullptr,nullptr,WINHTTP_FLAG_SECURE));
         DWORD flags=WINHTTP_DISABLE_REDIRECTS|WINHTTP_DISABLE_COOKIES;
         check(WinHttpSetOption(req.h,WINHTTP_OPTION_DISABLE_FEATURE,&flags,sizeof(flags)));
         check(WinHttpSetTimeouts(req.h,10000,15000,30000,90000));
-        check(WinHttpSendRequest(req.h,std::wstring(header.begin(),header.end()).c_str(),-1L,body.data(),DWORD(body.size()),DWORD(body.size()),0));
-        check(WinHttpReceiveResponse(req.h,nullptr));
+        io.attach(req.h);
+        io.wait(c,WinHttpSendRequest(req.h,std::wstring(header.begin(),header.end()).c_str(),-1L,body.data(),DWORD(body.size()),DWORD(body.size()),reinterpret_cast<DWORD_PTR>(&io)));
+        io.wait(c,WinHttpReceiveResponse(req.h,nullptr));
         DWORD status=0,size=sizeof(status);
         check(WinHttpQueryHeaders(req.h,WINHTTP_QUERY_STATUS_CODE|WINHTTP_QUERY_FLAG_NUMBER,nullptr,&status,&size,nullptr));
         if(status==429&&attempt<2){
@@ -53,20 +104,19 @@ static void post(Context& c,const string& path,const json& payload,std::function
         }
         if(status==413)throw Overflow();
         if(status==400){
-            DWORD got=0;char msg[8192]{};
-            WinHttpReadData(req.h,msg,sizeof(msg),&got);
-            string detail(msg,got);
+            io.wait(c,WinHttpReadData(req.h,io.buf,sizeof(io.buf),nullptr));
+            string detail(io.buf,io.count);
             if(detail.find("context")!=string::npos||detail.find("too long")!=string::npos)throw Overflow();
         }
         if(status!=200) throw runtime_error("DeepSeek HTTP "+std::to_string(status)+
             (status==401?" 鉴权失败":status==402?" 余额不足":status==429?" 限流":status==400?" 检查模型、思考档位和上下文长度":" 请求失败"));
-        DWORD count; char buf[8192]; size_t bytes=0;
+        size_t bytes=0;
         for(;;){
             if(*c.cancel) throw runtime_error("已中止");
-            check(WinHttpReadData(req.h,buf,sizeof(buf),&count));
-            if(!count) return;
-            if((bytes+=count)>32*1024*1024) throw runtime_error("响应过大");
-            receive(string(buf,count));
+            io.wait(c,WinHttpReadData(req.h,io.buf,sizeof(io.buf),nullptr));
+            if(!io.count) return;
+            if((bytes+=io.count)>32*1024*1024) throw runtime_error("响应过大");
+            receive(string(io.buf,io.count));
         }
     }
 }
@@ -110,7 +160,7 @@ struct Stream {
             require(!open&&e.at("index")==blocks.size());
             blocks.push_back(e.at("content_block"));open=true;args.clear();
             if(blocks.back().at("type")=="text"){
-                auto s=blocks.back().value("text","");text+=s;if(!s.empty())c.emit(s);
+                auto s=blocks.back().value("text","");text+=s;if(!s.empty())c.output(s,"assistant");
             }
             return;
         }
@@ -129,7 +179,7 @@ struct Stream {
         auto& d=e.at("delta");auto t=d.at("type");
         if(t=="text_delta"){
             require(b.at("type")=="text");
-            auto s=d.at("text").get<string>();b["text"]=b.value("text","")+s;text+=s;c.emit(s);
+            auto s=d.at("text").get<string>();b["text"]=b.value("text","")+s;text+=s;c.output(s,"assistant");
         }else if(t=="input_json_delta"){
             require(b.at("type")=="tool_use");args+=d.at("partial_json").get<string>();
         }else if(t=="thinking_delta"||t=="signature_delta"){
@@ -228,6 +278,7 @@ static string loop(Context& c,const string& prompt,Transport transport){
             {"system",systemPrompt(c,tools)},{"thinking",{{"type",c.thinking=="off"?"disabled":"enabled"}}}};
         if(c.thinking!="off")body["output_config"]={{"effort",c.thinking}};
         if(!tools.empty())body["tools"]=tools;
+        if(c.progress)c.progress("请求模型");
         Stream stream{c};
         try{transport(body,stream);stream.finish();}
         catch(const Overflow&){
@@ -257,13 +308,14 @@ static string loop(Context& c,const string& prompt,Transport transport){
                 if(stalled||*c.cancel||c.state.value("tokens",0)>=c.state.value("tokenBudget",INT_MAX))throw runtime_error("重复调用、取消或预算耗尽，已阻止");
                 if(std::none_of(tools.begin(),tools.end(),[&](auto& t){return t.at("name")==name;}))
                     throw runtime_error("本轮未授权工具");
-                c.emit("\n→ "+name+"\n");
+                if(c.progress)c.progress("执行 "+name);
+                c.output((c.display?"→ ":"\n→ ")+name+"\n","tool");
                 static const std::set<string> builtin={"read","edit","write","bash","websearch","webfetch"};
                 r=builtin.count(name)?runtimeCall(c,name,input):skillCall(c,name,input);
             }catch(const std::exception& e){r={{"ok",false},{"error",e.what()}};}
             auto ms=duration_cast<milliseconds>(steady_clock::now()-start).count();
             bool ok=r.is_object()&&r.value("ok",true);
-            c.emit(string(ok?"✓ ":"✗ ")+name+" "+std::to_string(ms)+" ms\n");
+            c.output(string(ok?"✓ ":"✗ ")+name+" "+std::to_string(ms)+" ms\n",ok?"tool":"error");
             string s=r.dump(-1,' ',false,json::error_handler_t::replace);
             if(s.size()>52000)s=s.substr(0,52000)+"… 已截断";
             results.push_back({{"type","tool_result"},{"tool_use_id",b.at("id")},{"is_error",!ok},{"content",s}});

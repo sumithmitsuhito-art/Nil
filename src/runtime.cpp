@@ -630,6 +630,10 @@ json jobs(Context&c,const json&a,bool local){
         Sleep(25);j=status(id);
         if(running(j)&&!live(j,ctl)){j=status(id);if(running(j))j["state"]="lost";}
     }
+    if(running(j)&&op=="run"&&c.display&&*c.cancel&&!a.value("background",false)){
+        ctl->stop=1;
+        c.display("已请求停止前台任务 "+id+"，可用 /jobs 查看状态\n","tool");
+    }
     if(running(j)){
         if(op=="run")ctl->bg=1;
         j["keep"]=bool(ctl->keep);j["background"]=bool(ctl->bg);j["timeoutMs"]=LONG(ctl->timeout);
@@ -757,7 +761,7 @@ bool runtimeCommand(Context&c,const string&line){
         a["action"]=action;a["jobId"]=id;
         if(action=="output"){uint64_t cursor;if(is>>cursor)a["cursor"]=cursor;}
     }
-    c.emit(stringify(jobs(c,a,true))+"\n");return true;
+    c.output(stringify(jobs(c,a,true))+"\n","tool");return true;
 }
 }
 

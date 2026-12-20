@@ -1,0 +1,592 @@
+#include "tui.hpp"
+#include <windows.h>
+#include <algorithm>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+namespace nil {
+namespace screen {
+using W=std::wstring;
+using std::string;
+using std::vector;
+using std::min;
+using std::max;
+using std::to_wstring;
+W wide(const string& s){
+    int n=MultiByteToWideChar(CP_UTF8,0,s.data(),int(s.size()),nullptr,0);
+    W w(n,0);
+    if(n)MultiByteToWideChar(CP_UTF8,0,s.data(),int(s.size()),w.data(),n);
+    for(auto& ch:w)if((ch<32&&ch!=10&&ch!=13&&ch!=9)||(ch>=127&&ch<=159))ch=L'�';
+    return w;
+}
+string utf(const W& w){
+    int n=WideCharToMultiByte(CP_UTF8,0,w.data(),int(w.size()),nullptr,0,nullptr,nullptr);
+    string s(n,0);
+    if(n)WideCharToMultiByte(CP_UTF8,0,w.data(),int(w.size()),s.data(),n,nullptr,nullptr);
+    return s;
+}
+
+// Group combining marks, surrogate pairs and joined emoji when wrapping or editing.
+unsigned point(const W& w,int i){
+    unsigned a=w[i];
+    if(a>=0xd800&&a<0xdc00&&i+1<int(w.size())&&(w[i+1]&0xfc00)==0xdc00)
+        return ((a-0xd800)<<10)+w[i+1]-0xdc00+65536;
+    return a;
+}
+bool mark(unsigned c){
+    if(c<0x300||c>=0x4e00&&c<=0x9fff)return false;
+    if(c>=0x1f3fb&&c<=0x1f3ff||c==0xfe0f||c==0xfe0e)return true;
+    WORD type=0;
+    wchar_t a=wchar_t(c);
+    return c<65536&&GetStringTypeW(CT_CTYPE3,&a,1,&type)&&(type&(C3_NONSPACING|C3_DIACRITIC|C3_VOWELMARK));
+}
+bool flag(unsigned c){return c>=0x1f1e6&&c<=0x1f1ff;}
+int next(const W& w,int i){
+    if(i>=int(w.size()))return int(w.size());
+    unsigned c=point(w,i);
+    i+=1+(c>65535);
+    if(c==10)return i;
+    bool join=false;
+    while(i<int(w.size())&&w[i]!=10){
+        unsigned d=point(w,i);
+        if(!join&&!mark(d)&&d!=0x200d&&!(flag(c)&&flag(d)))break;
+        join=d==0x200d;
+        i+=1+(d>65535);c=0;
+    }
+    return i;
+}
+int prev(const W& w,int i){
+    if(!i)return 0;
+    int start=int(w.rfind(L'\n',i-1)+1);
+    if(start==i)return i-1;
+    for(int j=start;;){
+        int k=next(w,j);
+        if(k>=i)return j;
+        j=k;
+    }
+}
+int cells(unsigned c){
+    return 1+(c>=0x1100&&(c<=0x115f||c==0x2329||c==0x232a||
+        c>=0x2e80&&c<=0xa4cf||c>=0xac00&&c<=0xd7a3||c>=0xf900&&c<=0xfaff||
+        c>=0xfe10&&c<=0xfe6f||c>=0xff01&&c<=0xff60||c>=0xffe0&&c<=0xffe6||
+        c>=0x1f000&&c<=0x1faff||c>=0x20000&&c<=0x3fffd));
+}
+int width(const W& w){
+    int n=0;
+    for(int i=0;i<int(w.size());i=next(w,i))n+=cells(point(w,i));
+    return n;
+}
+W clip(const W& w,int limit){
+    int i=0,n=0;
+    while(i<int(w.size())&&(n+=cells(point(w,i)))<=limit)i=next(w,i);
+    return w.substr(0,i);
+}
+W flat(W w){
+    for(auto& ch:w)if(ch<32)ch=' ';
+    return w;
+}
+struct Row{int begin,end;};
+vector<Row> wrap(const W& w,int cols,bool editor=false){
+    vector<Row> r;
+    int start=0,x=0;
+    for(int i=0;i<int(w.size());i=next(w,i)){
+        if(w[i]==10){
+            r.push_back({start,i});start=i+1;x=0;
+            continue;
+        }
+        int n=cells(point(w,i));
+        if(x&&x+n>cols){r.push_back({start,i});x=0;start=i;}
+        x+=n;
+    }
+    int end=int(w.size());
+    r.push_back({start,end});
+    if(editor&&x>=cols)r.push_back({end,end});
+    return r;
+}
+int locate(const vector<Row>& rows,int pos){
+    int i=int(rows.size())-1;
+    while(i&&rows[i].begin>pos)--i;
+    return i;
+}
+
+struct Draft {
+    W text;
+    int pos=0;
+    void set(W s){text=std::move(s);pos=int(text.size());}
+    void insert(const W& s){text.insert(pos,s);pos+=int(s.size());}
+    bool vertical(int cols,int delta){
+        auto rows=wrap(text,cols,true);
+        int i=locate(rows,pos);
+        if(i+delta<0||i+delta>=int(rows.size()))return false;
+        int x=width(text.substr(rows[i].begin,pos-rows[i].begin));
+        auto row=rows[i+delta];
+        pos=row.begin+int(clip(text.substr(row.begin,row.end-row.begin),x).size());
+        if(i+delta+1<int(rows.size())&&rows[i+delta+1].begin==pos)pos=prev(text,pos);
+        return true;
+    }
+};
+
+const W reset=L"\x1b[0m",ink=L"\x1b[38;2;220;230;240m",mint=L"\x1b[38;2;94;234;201m",
+    muted=L"\x1b[38;2;144;164;185m",sky=L"\x1b[38;2;137;191;255m",
+    gold=L"\x1b[38;2;244;198;123m",red=L"\x1b[38;2;255;143;142m",
+    bg=L"\x1b[48;2;16;22;31m",panel=L"\x1b[48;2;28;39;51m",selected=L"\x1b[48;2;26;68;70m",
+    bold=L"\x1b[1m";
+struct Command{const wchar_t* id;const wchar_t* hint;bool argument=false;};
+constexpr Command commands[]={
+    {L"/help",L"帮助与快捷键"},{L"/sessions",L"会话列表 · 可加搜索词"},{L"/resume",L"恢复会话 ID",true},
+    {L"/new",L"新建会话"},{L"/model",L"查看或切换模型"},{L"/thinking",L"推理强度  off / low / high / max"},
+    {L"/auth",L"输入密钥 · clear 清除"},{L"/permissions",L"查看信任 · trust / revoke"},
+    {L"/usage",L"用量统计"},{L"/context",L"上下文"},{L"/compact",L"压缩上下文"},{L"/window",L"上下文窗口"},
+    {L"/session",L"当前会话"},{L"/tree",L"会话树"},{L"/show",L"查看节点",true},{L"/fork",L"从节点分支"},
+    {L"/clone",L"克隆会话"},{L"/fork-from",L"从其他会话分支",true},{L"/view",L"查看会话 ID",true},
+    {L"/name",L"重命名会话",true},{L"/archive",L"归档会话 ID",true},{L"/restore",L"取消归档 ID",true},
+    {L"/delete",L"删除会话 ID",true},{L"/export",L"导出路径 .md / .jsonl",true},
+    {L"/prompt",L"提示词"},{L"/pwd",L"工作目录"},{L"/rules",L"项目规则"},{L"/reload",L"重新加载"},
+    {L"/retry",L"重试"},{L"/skills",L"管理 Skill"},{L"/skill",L"查看 Skill 提示词",true},
+    {L"/agents",L"子任务"},{L"/jobs",L"后台命令"},{L"/terminal",L"终端列表"},{L"/diff",L"文件改动"},
+    {L"/quit",L"退出 Nil"}
+};
+
+struct Line {
+    string role;
+    W text;
+    bool first=false,code=false;
+};
+struct Log {
+    std::deque<Line> lines;
+    vector<W> cache;
+    int cols=0,anchor=-1,page=1;
+    size_t cached=0,units=0;
+    void add(const string& role,const W& text){
+        if(text.empty())return;
+        if(lines.empty()||lines.back().role!=role||role=="user"){
+            if(!lines.empty()&&lines.back().text.empty())lines.pop_back();
+            lines.push_back({role,L"",true});
+        }
+        for(auto c:text){
+            auto& l=lines.back();
+            if(c==13)continue;
+            if(c==10){
+                bool fence=l.text.rfind(L"```",0)==0;
+                lines.push_back({role,L"",false,l.code!=fence});
+            }else if(c==9){l.text+=L"    ";units+=4;}
+            else{l.text+=c;++units;}
+        }
+        if(lines.size()>16000||units>2000000){
+            while(lines.size()>1&&(lines.size()>12000||units>1500000)){
+                units-=lines.front().text.size();lines.pop_front();
+            }
+            if(lines.front().text.size()>2000000){
+                lines.front().text.erase(0,lines.front().text.size()-1500000);
+                units=1500000;
+            }
+            cached=0;cache.clear();
+            if(anchor>=0)anchor=0;
+        }
+    }
+    // Cache complete logical lines. Only the unfinished tail changes while streaming.
+    void layout(int w){
+        if(w!=cols){cols=w;cached=0;cache.clear();}
+        int pad=cols>=30?3:1;
+        for(size_t i=cached;i<lines.size();++i){
+            auto& l=lines[i];
+            if(l.first){
+                if(i)cache.emplace_back();
+                W label=l.role=="user"?sky+L"你":l.role=="assistant"?mint+L"Nil":
+                    l.role=="tool"?gold+L"工具":l.role=="error"?red+L"错误":muted+L"系统";
+                cache.push_back(W(pad,' ')+bold+label);
+            }
+            bool fence=l.text.rfind(L"```",0)==0;
+            W color=l.role=="error"?red:l.role=="system"||l.role=="tool"?muted:ink;
+            if(fence)color=sky;
+            else if(l.text.rfind(L"+",0)==0)color=mint;
+            else if(l.text.rfind(L"-",0)==0&&l.text.rfind(L"- ",0)!=0)color=red;
+            else if(l.code)color=sky;
+            else if(l.text.rfind(L"#",0)==0)color=bold+ink;
+            W prefix=(l.code||fence?panel:L"")+W(pad,' ')+color;
+            if(!l.text.empty()||i+1<lines.size())
+                for(auto r:wrap(l.text,max(2,cols-pad-1)))cache.push_back(prefix+l.text.substr(r.begin,r.end-r.begin));
+            if(i+1<lines.size()){cached=i+1;fixed=cache.size();}
+        }
+    }
+    size_t fixed=0;
+    void invalidateTail(){cache.resize(cached?fixed:0);}
+    void scroll(int amount){
+        int end=max(0,int(cache.size())-page);
+        anchor=max(0,(anchor<0?end:anchor)+amount);
+        if(anchor>=end)anchor=-1;
+    }
+};
+
+struct Frame{vector<W> rows;int x=0,y=0;};
+struct View {
+    TuiStatus state;
+    Log log;
+    Draft draft,saved,stash;
+    vector<W> history;
+    std::deque<W> queue;
+    int back=0,choice=0,cols=50;
+    bool dismissed=false,hidden=false,modal=false,running=false,waiting=false,quit=false,pause=false;
+    W answer,note;
+    ULONGLONG started=0;
+    std::function<void()> cancel;
+
+    vector<Command> menu() const{
+        vector<Command> v;
+        const auto& t=draft.text;
+        if(modal||dismissed||t.empty()||t[0]!='/'||t.find_first_of(L" \n")!=W::npos)return v;
+        W q=t.substr(1);
+        for(auto c:commands)if(W(c.id).find(q)==1)v.push_back(c);
+        for(auto c:commands)if(W(c.id).find(q)!=1&&(W(c.id).find(q)!=W::npos||W(c.hint).find(q)!=W::npos))v.push_back(c);
+        return v;
+    }
+    void changed(){choice=0;dismissed=false;note.clear();}
+    void browse(int dir){
+        int index=back+dir;
+        if(index<0||index>int(history.size())||modal)return;
+        if(!back)stash=draft;
+        back=index;
+        if(index)draft.set(history[history.size()-index]);
+        else draft=stash;
+        changed();dismissed=true;
+    }
+    void receive(W line){
+        answer=std::move(line);waiting=false;
+        if(!modal&&!answer.empty()){
+            if(history.empty()||history.back()!=answer)history.push_back(answer);
+            if(history.size()>200)history.erase(history.begin());
+            log.add("user",answer);
+            pause=answer==L"/auth";
+        }
+        log.anchor=-1;
+    }
+    void submit(){
+        auto& t=draft.text;
+        if(!modal&&t.rfind(L"/auth",0)==0&&t!=L"/auth"&&t!=L"/auth clear"){
+            draft.set(L"/auth");note=L"请先提交 /auth，再单独输入密钥";return;
+        }
+        if(waiting)receive(t);
+        else if(!t.empty()){
+            if(t[0]=='!'||t[0]=='/'){note=L"请等待当前任务结束再执行命令";return;}
+            if(queue.size()>=8){note=L"队列已满";return;}
+            queue.push_back(t);
+        }
+        draft={};back=0;changed();
+    }
+    void paste(const W& s){
+        W w;
+        wchar_t last=0;
+        for(auto c:s){
+            if(c==13||c==10){
+                if(!hidden&&!(last==13&&c==10))w+='\n';
+            }else if(c==9)w+=L"    ";
+            else if(c>=32&&(c<127||c>=160))w+=c;
+            last=c;
+        }
+        draft.insert(w);changed();
+    }
+    void key(int k,wchar_t c,bool ctrl=false,bool shift=false){
+        auto& t=draft.text;auto& p=draft.pos;
+        auto options=menu();
+        note.clear();
+        if(k==VK_PRIOR||k==VK_NEXT){
+            log.scroll(max(1,log.page-1)*(k==VK_PRIOR?-1:1));return;
+        }
+        if(ctrl&&k=='C'||k==VK_ESCAPE){
+            if(!options.empty()&&k==VK_ESCAPE){dismissed=true;return;}
+            if(modal){receive({});draft={};return;}
+            if(running){cancel();note=L"正在中断…";return;}
+            if(ctrl){draft={};back=0;changed();}
+            else if(!queue.empty()&&t.empty()){draft.set(queue.back());queue.pop_back();}
+            else log.anchor=-1;
+            return;
+        }
+        if(ctrl&&k=='D'&&t.empty()&&!modal&&!running&&waiting){quit=true;waiting=false;return;}
+        if(ctrl&&k=='V'){
+            if(OpenClipboard(nullptr)){
+                HANDLE h=GetClipboardData(CF_UNICODETEXT);
+                if(h)if(auto data=static_cast<const wchar_t*>(GlobalLock(h))){
+                    paste(data);GlobalUnlock(h);
+                }
+                CloseClipboard();
+            }
+            return;
+        }
+        if(k==VK_UP||k==VK_DOWN){
+            int d=k==VK_UP?-1:1;
+            if(!options.empty()&&!ctrl)choice=(choice+d+int(options.size()))%int(options.size());
+            else if(ctrl||!draft.vertical(cols,d))browse(-d);
+            return;
+        }
+        if((k==VK_RETURN||k==VK_TAB)&&!shift&&!ctrl&&!options.empty()){
+            auto cmd=options[choice];
+            if(k==VK_TAB||cmd.argument||t!=cmd.id){
+                draft.set(W(cmd.id)+(cmd.argument||k==VK_TAB&&W(cmd.id)!=L"/auth"?L" ":L""));changed();dismissed=true;return;
+            }
+        }
+        if(k==VK_RETURN&&!shift&&!ctrl&&c!=10){submit();return;}
+        if(k==VK_RETURN||c==10||ctrl&&k=='J'){
+            if(!hidden){draft.insert(L"\n");changed();}
+            return;
+        }
+        if(k==VK_HOME||ctrl&&k=='A'){p=ctrl||!p?0:int(t.rfind(L'\n',p-1)+1);return;}
+        if(k==VK_END||ctrl&&k=='E'){
+            log.anchor=-1;
+            auto e=t.find(L'\n',p);p=ctrl||e==W::npos?int(t.size()):int(e);return;
+        }
+        if(k==VK_LEFT){p=prev(t,p);return;}
+        if(k==VK_RIGHT){p=next(t,p);return;}
+        if(ctrl&&k=='U'){draft={};back=0;}
+        else if(k==VK_BACK){int i=prev(t,p);t.erase(i,p-i);p=i;}
+        else if(k==VK_DELETE)t.erase(p,next(t,p)-p);
+        else if(k==VK_TAB&&!hidden)draft.insert(L"    ");
+        else if(c>=32&&(c<127||c>=160))draft.insert(W(1,c));
+        else return;
+        changed();
+    }
+    Frame draw(int w,int h){
+        Frame f;
+        f.rows.resize(h);
+        if(w<12||h<4){f.rows[0]=mint+clip(L" Nil · 请放大窗口",w);return f;}
+        int margin=w>=30?2:1;
+        W gap(margin,' ');
+        W path=flat(wide(state.cwd)),model=flat(wide(state.model)),level=flat(wide(state.thinking));
+        W activity=running?flat(wide(state.status)):L"就绪";
+        if(activity.empty())activity=L"运行中";
+        if(running){
+            auto ms=GetTickCount64()-started;
+            activity=W(1,L"◐◓◑◒"[(ms/200)%4])+L" "+activity+L" "+to_wstring(ms/1000)+L"s";
+        }
+        activity=clip(activity,max(4,w/3));
+        W right=activity;
+        if(w>=44)right=clip(model,w/3)+(w>=62&&!level.empty()?L" · "+clip(level,8):L"")+L"    "+right;
+        int space=w-2*margin-3-width(right);
+        if(space>=9){
+            if(width(path)>space-5)path=L"…"+path.substr(path.find_last_of(L"\\/")+1);
+            path=L"   "+clip(path,space-5);
+        }else path.clear();
+        f.rows[0]=panel+gap+mint+bold+L"Nil\x1b[22m"+ink+path+
+            W(max(0,space-width(path)),' ')+ (running?gold:mint)+right;
+        W prompt=flat(wide(state.prompt));
+        if(prompt.empty()||prompt==L"nil> "||modal)prompt=hidden?L"密钥  ":L"› ";
+        prompt=clip(prompt,w/3);
+        cols=w-margin-width(prompt)-1;
+        W input=hidden?W(draft.text.size(),L'•'):draft.text;
+        auto rows=wrap(input,cols,true);
+        int cursor=locate(rows,draft.pos);
+        int count=min(max(1,h/3),int(rows.size()));
+        int start=max(0,cursor-count+1);
+        int edit=h-1-count;
+        int bar=edit-(h>=7);
+        auto opts=menu();
+        int popup=min({int(opts.size()),5,max(0,bar-2)});
+        if(!popup&&!opts.empty()&&bar>1)popup=1;
+        log.page=bar-popup-1;
+        log.invalidateTail();log.layout(w);
+        int end=max(0,int(log.cache.size())-log.page);
+        int top=log.anchor<0?end:min(log.anchor,end);
+        for(int n=0;n<log.page&&top+n<int(log.cache.size());++n)f.rows[1+n]=log.cache[top+n];
+        if(history.empty()&&!end&&log.page>=9+int(log.cache.size())&&!modal&&!running){
+            int y=3+int(log.cache.size());
+            f.rows[y]=gap+mint+clip(L"从这里开始",w-margin);
+            int i=0;
+            for(auto s:{L"/sessions    查找最近会话",L"/model       查看当前模型",L"/help        查看命令和快捷键"})
+                f.rows[y+2+i++]=gap+muted+clip(s,w-margin);
+        }
+        int offset=max(0,choice-popup+1);
+        for(int i=0;i<popup;++i){
+            auto cmd=opts[offset+i];
+            bool sel=offset+i==choice;
+            W id=cmd.id;
+            W name=id+W(max(1,14-int(id.size())),' ');
+            f.rows[bar-popup+i]=(sel?selected:panel)+gap+(sel?mint:ink)+clip(name,w-margin)
+                +muted+clip(cmd.hint,w-margin-width(name));
+        }
+        W info=flat(wide(state.footer));
+        if(!state.trusted)info=L"未信任 · /permissions trust   "+info;
+        if(!queue.empty())info=L"排队 "+to_wstring(queue.size())+L"   "+info;
+        if(log.anchor>=0)info=L"↓ "+to_wstring(end-top)+L" 行  End 跟随   "+info;
+        if(bar!=edit)f.rows[bar]=gap+muted+clip(info,w-margin);
+        for(int n=0;n<count;++n){
+            auto r=rows[start+n];
+            W s=input.substr(r.begin,r.end-r.begin);
+            bool empty=input.empty();
+            if(empty)s=clip(hidden?L"仅本次使用，输入已隐藏":modal?L"请输入回复":running?
+                L"继续输入，Enter 排队…":L"输入任务，或键入 / 查找命令…",cols);
+            f.rows[edit+n]=panel+gap+mint+(n?W(width(prompt),' '):prompt)+(empty?muted:ink)+s;
+        }
+        f.y=edit+cursor-start;f.x=margin+width(prompt)+width(input.substr(rows[cursor].begin,draft.pos-rows[cursor].begin));
+        W help=modal?L"Enter 确认   Esc 取消":running?L"Esc 中断   Enter 排队   Ctrl+J 换行":
+            !opts.empty()?L"↑↓ 选择   Tab 补全   Esc 关闭   "+to_wstring(choice+1)+L"/"+to_wstring(opts.size()):
+            L"Enter 发送   Ctrl+J 换行   ↑↓ 历史   PgUp/PgDn 翻页   Ctrl+D 退出";
+        f.rows.back()=gap+(note.empty()?muted:gold)+clip(note.empty()?help:note,w-margin);
+        return f;
+    }
+};
+W at(int y,int x){
+    return L"\x1b["+to_wstring(y+1)+L";"+to_wstring(x+1)+L"H";
+}
+struct Terminal {
+    HANDLE in=GetStdHandle(STD_INPUT_HANDLE),out=GetStdHandle(STD_OUTPUT_HANDLE);
+    DWORD oldIn{},oldOut{};
+    CONSOLE_CURSOR_INFO cursor{};
+    bool active=false;
+    Frame last;
+    int cols=0;
+    bool send(const W& w){
+        DWORD n;
+        return WriteConsoleW(out,w.data(),DWORD(w.size()),&n,nullptr)&&n==w.size();
+    }
+    Terminal(){
+        if(!GetConsoleMode(in,&oldIn)||!GetConsoleMode(out,&oldOut))return;
+        GetConsoleCursorInfo(out,&cursor);
+        if(!SetConsoleMode(out,oldOut|ENABLE_PROCESSED_OUTPUT|ENABLE_VIRTUAL_TERMINAL_PROCESSING))return;
+        if(!SetConsoleMode(in,ENABLE_EXTENDED_FLAGS|ENABLE_WINDOW_INPUT|ENABLE_MOUSE_INPUT)){
+            SetConsoleMode(out,oldOut);return;
+        }
+        active=true;
+        if(!send(L"\x1b[?1049h\x1b[?2004h\x1b[?1000h\x1b[?1006h"))restore();
+    }
+    void restore(){
+        if(!active)return;
+        send(L"\x1b[0m\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[?25h\x1b[?1049l");
+        SetConsoleMode(in,oldIn);SetConsoleMode(out,oldOut);
+        if(cursor.dwSize)SetConsoleCursorInfo(out,&cursor);
+        active=false;
+    }
+    ~Terminal(){restore();}
+    bool paint(View& view,bool dirty){
+        CONSOLE_SCREEN_BUFFER_INFO info;
+        if(!GetConsoleScreenBufferInfo(out,&info))return false;
+        auto r=info.srWindow;
+        int w=max(1,r.Right-r.Left),h=max(1,1+r.Bottom-r.Top);
+        bool resize=w!=cols||h!=int(last.rows.size());
+        if(!dirty&&!resize)return true;
+        auto f=view.draw(w,h);
+        W diff;
+        for(int i=0;i<h;++i)if(resize||last.rows[i]!=f.rows[i])
+            diff+=at(i,0)+reset+bg+f.rows[i]+L"\x1b[K";
+        bool changed=!diff.empty()||last.x!=f.x||last.y!=f.y;
+        last=std::move(f);cols=w;
+        return !changed||send(L"\x1b[?25l"+diff+reset+at(last.y,last.x)+L"\x1b[?25h");
+    }
+};
+} // screen
+
+struct Tui::Impl:screen::View {
+    screen::Terminal term;
+    std::mutex mu;
+    std::condition_variable ready;
+    bool stop=false,dirty=true;
+    std::thread worker;
+    explicit Impl(std::function<void()> fn){
+        cancel=std::move(fn);
+        if(term.active)worker=std::thread([this]{
+            try{loop();}catch(...){}
+            std::lock_guard lock(mu);quit=true;ready.notify_one();
+        });
+    }
+    ~Impl(){
+        {std::lock_guard lock(mu);stop=true;}
+        if(worker.joinable())worker.join();
+    }
+    bool pasting=false;
+    screen::W marker,pasted;
+    ULONGLONG escapeTime=0;
+    void process(KEY_EVENT_RECORD e){
+        wchar_t c=e.uChar.UnicodeChar;
+        bool ctrl=(e.dwControlKeyState&(LEFT_CTRL_PRESSED|RIGHT_CTRL_PRESSED))!=0;
+        bool shift=(e.dwControlKeyState&SHIFT_PRESSED)!=0;
+        if(!marker.empty()||c==27){
+            marker+=c;escapeTime=GetTickCount64();
+            screen::W target=pasting?L"\x1b[201~":L"\x1b[200~";
+            if(marker==target){
+                if(pasting){paste(pasted);pasted.clear();}
+                pasting=!pasting;marker.clear();return;
+            }
+            if(target.find(marker)==0)return;
+            if(pasting)pasted+=marker.substr(0,marker.size()-1);
+            else key(VK_ESCAPE,27);
+            marker.clear();
+        }
+        if(pasting){pasted+=c;return;}
+        key(e.wVirtualKeyCode,c,ctrl,shift);
+    }
+    void loop(){
+        ULONGLONG tick=0;
+        while(true){
+            DWORD event=WaitForSingleObject(term.in,12);
+            std::unique_lock lock(mu);
+            if(stop||quit||event==WAIT_FAILED)break;
+            if(pause){
+                ready.notify_one();
+                ready.wait_for(lock,std::chrono::milliseconds(16));
+                continue;
+            }
+            if(event==WAIT_OBJECT_0){
+                for(int i=0;i<512&&!pause;++i){
+                    DWORD n;
+                    INPUT_RECORD record{};
+                    if(!PeekConsoleInputW(term.in,&record,1,&n)||!n)break;
+                    if(!ReadConsoleInputW(term.in,&record,1,&n)||!n)return;
+                    auto& mouse=record.Event.MouseEvent;
+                    if(record.EventType==MOUSE_EVENT&&mouse.dwEventFlags==MOUSE_WHEELED){
+                        log.scroll(short(HIWORD(mouse.dwButtonState))>0?-3:3);dirty=true;
+                    }else if(record.EventType==KEY_EVENT){
+                        auto e=record.Event.KeyEvent;
+                        if(e.bKeyDown||e.wVirtualKeyCode==VK_MENU&&e.uChar.UnicodeChar){
+                            bool fromInput=waiting;
+                            for(int j=0;j<e.wRepeatCount&&!pause;++j)process(e);
+                            if(fromInput&&!waiting){dirty=true;break;}
+                            dirty=true;
+                        }
+                    }
+                }
+            }
+            auto now=GetTickCount64();
+            if(!marker.empty()&&now-escapeTime>45){
+                if(!pasting)key(VK_ESCAPE,27);
+                marker.clear();dirty=true;
+            }
+            if(!waiting)ready.notify_one();
+            if(!term.paint(*this,dirty||running&&now/200!=tick))break;
+            tick=now/200;dirty=false;
+        }
+    }
+};
+Tui::Tui(std::function<void()> fn):p(std::make_unique<Impl>(std::move(fn))){}
+Tui::~Tui()=default;
+bool Tui::active()const{return p->term.active;}
+void Tui::update(const TuiStatus& state){
+    std::lock_guard lock(p->mu);p->state=state;p->dirty=true;
+}
+void Tui::busy(bool running){
+    std::lock_guard lock(p->mu);
+    p->running=running;p->started=GetTickCount64();p->dirty=true;
+}
+void Tui::write(const std::string& text,const std::string& role){
+    auto w=screen::wide(text);
+    std::lock_guard lock(p->mu);
+    p->log.add(role,w);p->dirty=true;
+}
+bool Tui::read(std::string& line,bool hidden,bool modal){
+    std::unique_lock lock(p->mu);
+    if(!active()||p->quit)return false;
+    p->pause=false;p->running=false;p->waiting=true;p->dirty=true;
+    p->modal=modal||hidden;p->hidden=hidden;p->note.clear();
+    if(p->modal){
+        p->saved=std::move(p->draft);p->draft={};p->log.anchor=-1;
+    }else if(!p->queue.empty()){
+        p->receive(std::move(p->queue.front()));p->queue.pop_front();
+    }
+    p->ready.wait(lock,[&]{return !p->waiting||p->quit;});
+    if(p->modal){p->draft=std::move(p->saved);p->modal=p->hidden=false;p->dirty=true;}
+    if(p->quit)return false;
+    line=screen::utf(p->answer);p->answer.clear();
+    return true;
+}
+}
+

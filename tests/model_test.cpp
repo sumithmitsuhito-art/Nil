@@ -6,8 +6,21 @@ using namespace nil;
 static void expect(bool ok){
     if(!ok)throw std::runtime_error("offline assertion failed");
 }
+static void transportTest(){
+    Context c;
+    Transfer io;
+    Transfer::notify(nullptr,reinterpret_cast<DWORD_PTR>(&io),WINHTTP_CALLBACK_STATUS_READ_COMPLETE,nullptr,42);
+    io.wait(c,TRUE);
+    expect(io.count==42);
+    *c.cancel=true;
+    bool interrupted=false;
+    try{io.wait(c,TRUE);}
+    catch(const std::runtime_error& e){interrupted=string(e.what())=="已中止";}
+    expect(interrupted);
+}
 int wmain(){
     try{
+        transportTest();
         Context c;
         wchar_t exe[32768];GetModuleFileNameW(nullptr,exe,32768);
         c.root=fs::canonical(exe).parent_path();

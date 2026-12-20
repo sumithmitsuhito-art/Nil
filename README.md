@@ -1,6 +1,6 @@
 # Nil
 
-Windows x64 上使用 DeepSeek 的原生 C++ 命令行 Agent。当前为 0.2.0 开发版，使用行式交互。先看[实现进度与限制](docs/Nil-Status.md)，产品目标见[需求文档](docs/Nil-PRD.md)。
+Windows x64 上使用 DeepSeek 的原生 C++ 命令行 Agent。0.3.0 默认在交互终端中打开全屏 TUI。先看[实现进度与限制](docs/Nil-Status.md)，产品目标见[需求文档](docs/Nil-PRD.md)。
 
 ## 从项目目录启动
 
@@ -17,6 +17,22 @@ D:\Tools\Nil\nil.exe
 5. 用 `/session` 看当前会话，`/quit` 退出。下次在相同目录给启动命令加 `--continue`。更多参数见 `nil.exe --help`。
 
 程序目录内的 `runtime\git\` 和 `nil.exe` 要一起保留。运行后会产生 `data\`，它可能包含敏感的历史、代码片段和命令日志。迁移时先停止在运行的任务并退出，再复制整个目录。不要只复制 exe。
+
+## 全屏操作
+
+用 Windows Terminal 打开项目后直接启动即可。终端显示异常时，启动命令末尾加 `--plain` 切回逐行交互。标准输入或输出重定向时自动使用逐行模式。
+
+想先试界面，可以输入 `/`，按上下键选命令，再用 Tab 补全。试试 `/pwd`、`/context` 和 `/sessions`，都不需要调用模型。多行输入优先用 Ctrl+J，有些终端会把 Shift+Enter 当成普通回车。
+
+| 操作 | 键位 |
+|---|---|
+| 发送、多行换行 | Enter 发送，Ctrl+J 或 Shift+Enter 换行 |
+| 编辑草稿 | 左右移动，Home / End 到行首或行尾，Ctrl+A / Ctrl+E 到全文首尾，Ctrl+U 清空 |
+| 找回之前的输入 | ↑ / ↓ 先在多行间移动，到了边界切换历史。Ctrl+↑ / Ctrl+↓ 直接切换历史 |
+| 浏览长输出 | 滚轮或 PageUp / PageDown，End 回到最新输出并恢复跟随 |
+| 找命令 | `/` 后输入名称或中文关键词，↑ / ↓ 选择，Tab 补全，Enter 补全或执行已完整的命令，Esc 关闭菜单 |
+| 正在执行时继续输入 | Enter 将普通消息排队，最多 8 条。需要打断当前操作时用 Esc，有菜单时先关闭菜单 |
+| 退出 | 输入 `/quit` 或在输入框为空时按 Ctrl+D |
 
 ### 不用 API Key 的本地操作
 

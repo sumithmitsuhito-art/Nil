@@ -14,6 +14,12 @@ struct Context {
     bool safe=false,child=false;
     std::shared_ptr<std::atomic_bool> cancel=std::make_shared<std::atomic_bool>(false);
     std::function<void(string)> emit;
+    std::function<void(const string&,const string&)> display;
+    std::function<void(string)> progress;
+    void output(const string& text,const string& role) const {
+        if(display)display(text,role);
+        else emit(text);
+    }
     json state=json::object();
 };
 struct ProcResult {int code; std::string out,err;};

@@ -228,7 +228,7 @@ struct Conversation {
             json req={{"model",c.model},{"stream",true},{"max_tokens",2048},{"thinking",{{"type","disabled"}}},
                 {"system",instruction},{"messages",json::array({json{{"role","user"},{"content",summary+"\n"+clean(chunk)+liveState}}})}};
             if(estimate(req)+2048>c.state.value("tokenBudget",INT_MAX)-c.state.value("tokens",0)-cost)throw runtime_error("摘要超出剩余预算");
-            auto quiet=c;quiet.emit=[](string){};
+            auto quiet=c;quiet.display={};quiet.progress={};quiet.emit=[](string){};
             Stream reply{quiet};send(req,reply);reply.finish();
             if(reply.text.empty()||!reply.ids.empty()||*c.cancel)throw runtime_error("摘要无效或已取消");
             cost+=reply.usage.value("input_tokens",0)+reply.usage.value("output_tokens",0);
@@ -259,6 +259,21 @@ void restoreReport(Context& c){
     activate(c);
     history.recover(c);
     if(history.id){
+        if(c.display){
+            auto& messages=history.messages;
+            size_t begin=messages.size()>80?messages.size()-80:0;
+            if(begin)c.emit("显示最近 80 条消息，完整记录见 /view "+c.session+"\n");
+            for(size_t i=begin;i<messages.size();++i){
+                auto& msg=messages[i];
+                auto role=msg.at("role").get<string>();
+                auto& content=msg.at("content");
+                if(content.is_string())c.display(scrub(c,content.get<string>())+"\n",role);
+                else for(auto& block:content){
+                    if(block.at("type")=="text")c.display(scrub(c,block.at("text").get<string>())+"\n",role);
+                    if(block.at("type")=="tool_use")c.display("→ "+block.value("name","")+"\n","tool");
+                }
+            }
+        }
         auto& tip=history.tree.at(history.parent);
         c.emit("恢复 "+history.name+" · "+c.cwd.u8string()+" · 权限按当前环境，文件状态需重查\n");
         if(tip.contains("skills")&&tip.at("skills")!=versions(c))c.emit("Skill 变化 "+tip.at("skills").dump()+" → "+versions(c).dump()+"\n");
