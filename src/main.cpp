@@ -1,5 +1,6 @@
 #include "nil.hpp"
 #include "tui.hpp"
+#include "auth.hpp"
 #include <windows.h>
 #include <iostream>
 #include <fstream>
@@ -37,27 +38,42 @@ struct Console {
             if(hidden)throw runtime_error("/auth 需要交互终端");
             return bool(std::getline(std::cin,line));
         }
-        if(hidden&&!SetConsoleMode(input,mode&~ENABLE_ECHO_INPUT))throw runtime_error("无法隐藏输入");
         std::wstring w; wchar_t buf[1024];DWORD n;
+        if(hidden){
+            if(!SetConsoleMode(input,mode&~(ENABLE_ECHO_INPUT|ENABLE_LINE_INPUT)))throw runtime_error("无法隐藏输入");
+            wchar_t ch;
+            bool confirmed=false;
+            while(ReadConsoleW(input,&ch,1,&n,nullptr)&&n){
+                if(ch==27||cancelled)break;
+                if(ch==13||ch==10){confirmed=true;break;}
+                if(ch==8){if(!w.empty())w.pop_back();}
+                else if(ch>=32)w+=ch;
+            }
+            SetConsoleMode(input,mode);
+            std::cout<<"\n";
+            if(confirmed)line=fs::path(w).u8string();
+            SecureZeroMemory(w.data(),w.size()*sizeof(wchar_t));
+            return confirmed;
+        }
         while(ReadConsoleW(input,buf,1024,&n,nullptr)&&n){
             w.append(buf,n);
             if(w.back()==L'\n')break;
         }
-        if(hidden){SetConsoleMode(input,mode);std::cout<<"\n";}
         if(w.empty()||w.front()==26)return false;
         while(!w.empty()&&(w.back()==L'\r'||w.back()==L'\n'))w.pop_back();
         line=fs::path(w).u8string();
         return !w.empty()||!cancelled;
     }
 };
-static const char* help=R"(Nil 0.4.1   Windows / DeepSeek Messages
+static const char* help=R"(Nil 0.4.2   Windows / DeepSeek Messages
 nil [--cwd DIR] [--safe] [--plain] [--trust] [--no-session | --continue | --resume [ID]] [任务]
 nil [-p | --json] [--trust] [--cwd DIR] 任务
 nil doctor | --version | --help
 --trust 本次信任项目，允许工具与进程按当前用户权限工作。
 --plain 使用逐行交互，输入或输出重定向时自动启用。
 --safe 禁用 Skill 自动加载。--no-session 不保存对话，文件操作仍生效。
-/auth [clear]  /model [ID]  /thinking [off|low|high|max]  /usage
+/auth 默认加密保存  /auth temp 仅本次  /auth status 查看来源  /auth clear 清除
+/model [ID]  /thinking [off|low|high|max]  /usage
 /context  /prompt  /rules  /pwd  /reload  /permissions [trust|revoke]
 /session  /new  /resume [ID]  /sessions [搜索词]  /view ID  /name 名称
 /tree [节点]  /show 节点  /fork [节点]  /clone  /fork-from ID
@@ -106,7 +122,7 @@ int cli(int argc,wchar_t** argv){
     for(int i=1;i<argc;++i){
         string a=fs::path(argv[i]).u8string();
         if(a=="--help"||a=="--version"){
-            std::cout<<(a=="--help"?help:"Nil 0.4.1\n")<<(c.root/"data").u8string()<<"\n";return 0;
+            std::cout<<(a=="--help"?help:"Nil 0.4.2\n")<<(c.root/"data").u8string()<<"\n";return 0;
         }else if(a=="--cwd"&&i+1<argc)c.cwd=argv[++i];
         else if(a=="--plain")plain=true;
         else if(a=="--safe")c.safe=true;
@@ -127,14 +143,17 @@ int cli(int argc,wchar_t** argv){
     }
     single|=events;
     c.cwd=fs::canonical(c.cwd);
-    if(auto key=_wgetenv(L"DEEPSEEK_API_KEY"))c.key=fs::path(key).u8string();
-    _wputenv_s(L"DEEPSEEK_API_KEY",L"");
+    if(authPrefix(first)){std::cerr<<"/auth 仅支持交互命令，请勿附带密钥。\n";return 2;}
     initData();
     if(doctor){
         auto git=process(c.root,{"git","--version"}),bash=process(c.root,{"bash","--version"});
         std::cout<<"Nil "<<c.root.u8string()<<"\ncwd "<<c.cwd.u8string()<<"\ndata 可写 / UTF-8\n"<<git.out<<git.err<<bash.out<<bash.err;
         return git.code||bash.code;
     }
+    if(auto key=_wgetenv(L"DEEPSEEK_API_KEY"))c.key=fs::path(key).u8string();
+    _wputenv_s(L"DEEPSEEK_API_KEY",L"");
+    auth::Access credentials{c.root};
+    auto warning=credentials.start(c.key);
     auto project=projectRoot(c.cwd).u8string();
     c.state["project"]=project;c.state["temporary"]=temp;
     auto file=c.root/"data/config/trust.json";
@@ -183,6 +202,10 @@ int cli(int argc,wchar_t** argv){
         else if(screen)screen->write(s);
         else if(!single)std::cout<<s<<std::flush;
     };
+    if(!warning.empty()){
+        if(screen)c.emit(warning);
+        else std::cerr<<warning;
+    }
     fresh(c);
     if(latest||resume){
         auto list=sessions(c);
@@ -203,7 +226,7 @@ int cli(int argc,wchar_t** argv){
         string greeting=ui.value("greeting","");
         if(!greeting.empty()&&greeting!="Nil  /help")c.emit(greeting+"\n");
         if(!trusted)c.emit("项目未信任，工具已禁用。/permissions trust 可授权。\n");
-        if(c.key.empty())c.emit("输入 /auth 设置本次会话的 DeepSeek API Key。\n");
+        if(c.key.empty())c.emit("输入 /auth 加密保存 DeepSeek API Key，或 /auth temp 仅本次使用。\n");
     }else if(!single)c.emit(ui.value("greeting","Nil")+" · "+c.cwd.u8string()+" · "+c.model+
         (trusted?"":" · 未信任 /permissions trust")+(temp?" · 不保存会话":"")+(c.key.empty()?" · /auth 输入密钥":"")+" · /help\n");
     for(;;){
@@ -222,6 +245,9 @@ int cli(int argc,wchar_t** argv){
             if(!console.read(line))break;
         }
         if(line.empty())continue;
+        if(authPrefix(line)&&(line.rfind("/auth",0)!=0||(line.size()>5&&line[5]!=' '))){
+            c.emit("请单独输入 /auth，不要附带密钥。\n");continue;
+        }
         try{
             if(screen){screen->busy(true);c.progress("处理中");}
             if(trusted)deliver(c);
@@ -231,14 +257,15 @@ int cli(int argc,wchar_t** argv){
                 if(cmd=="/quit"||cmd=="/exit")break;
                 if(cmd=="/help")c.emit(help);
                 else if(cmd=="/auth"){
-                    if(arg=="clear")c.key.clear();
-                    else if(arg.empty()){
+                    if(arg=="clear")c.emit(credentials.clear(c.key));
+                    else if(arg=="status")c.emit(credentials.status());
+                    else if(arg.empty()||arg=="temp"){
+                        if(!terminal){std::cerr<<"密钥输入需要交互终端。\n";return 3;}
                         string key;
-                        if(!ask("DeepSeek API Key（仅本次）> ",key,true)||key.empty())continue;
-                        c.key=std::move(key);
+                        if(!ask(arg.empty()?"DeepSeek API Key（当前 Windows 用户加密保存）> ":"DeepSeek API Key（仅本次）> ",key,true)||key.empty())continue;
+                        c.emit(credentials.set(c.key,std::move(key),arg.empty()));
                     }
-                    else throw runtime_error("请单独输入 /auth");
-                    if(screen)c.emit(c.key.empty()?"已清除密钥\n":"已设置本次会话密钥\n");
+                    else throw runtime_error("请单独输入 /auth，不要附带密钥。");
                 }else if(cmd=="/model"||cmd=="/thinking"){
                     auto& field=cmd=="/model"?c.model:c.thinking;
                     if(arg.empty()&&terminal&&!screen){

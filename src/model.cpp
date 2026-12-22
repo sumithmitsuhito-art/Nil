@@ -24,7 +24,7 @@ struct HttpHandle {
     HttpHandle(const HttpHandle&)=delete;
 };
 struct Connection {
-    HttpHandle session{WinHttpOpen(L"Nil/0.4.1",WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,nullptr,nullptr,WINHTTP_FLAG_ASYNC)};
+    HttpHandle session{WinHttpOpen(L"Nil/0.4.2",WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,nullptr,nullptr,WINHTTP_FLAG_ASYNC)};
     HttpHandle host{WinHttpConnect(session.h,L"api.deepseek.com",443,0)};
 };
 

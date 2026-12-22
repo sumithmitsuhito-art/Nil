@@ -1,6 +1,6 @@
 # Nil
 
-Windows x64 上使用 DeepSeek 的原生 C++ 命令行 Agent。0.4.1 支持菜单选模型和思考强度，默认展示模型返回的思考、工具参数和结果，并统计速度、缓存命中率和预估费用。先看[实现进度与限制](docs/Nil-Status.md)，产品目标见[需求文档](docs/Nil-PRD.md)。
+Windows x64 上使用 DeepSeek 的原生 C++ 命令行 Agent。0.4.2 支持本地加密保存 API Key、菜单选模型和思考强度，默认展示模型返回的思考、工具参数和结果，并统计速度、缓存命中率和预估费用。先看[实现进度与限制](docs/Nil-Status.md)，产品目标见[需求文档](docs/Nil-PRD.md)。
 
 ## 从项目目录启动
 
@@ -11,12 +11,25 @@ D:\Tools\Nil\nil.exe
 ```
 
 1. 输入 `/pwd`、`/rules` 确认当前目录与规则。先检查项目，再决定是否用 `/permissions trust` 信任。信任后程序可按当前用户的权限直接执行工具。
-2. 输入 `/auth`，按提示输入官方 API Key。密钥仅在本次运行使用，可用 `/auth clear` 清除。也可临时从进程环境传入 `DEEPSEEK_API_KEY`。不要把密钥作为聊天消息发送。
+2. 输入 `/auth` 并回车，等遮罩输入框出现后再粘贴官方 API Key。保存成功后，在同一台电脑用同一 Windows 账户再次启动这份 Nil 会自动读取。旧版只在内存里保留密钥，升级后需要重新输入一次。
 3. 输入 `/model` 回车，用 ↑ / ↓ 选择 Flash 或 Pro，回车应用。输入 `/thinking` 回车，用同样的方式选择关闭、低、高或最高。当前选项已标出，Esc 取消。默认 Pro 和高。仍可直接用 `/model deepseek-flash` 或 `/thinking off`。
 4. 输入任务。发给模型的对话、相关规则和工具结果将离开本机。联网搜索与抓取也会将查询或 URL 发送给 DeepSeek。仅在允许发送这些内容时使用。
 5. 用 `/session` 看当前会话，`/quit` 退出。下次在相同目录给启动命令加 `--continue`。更多参数见 `nil.exe --help`。
 
 程序目录内的 `runtime\git\` 和 `nil.exe` 要一起保留。运行后会产生 `data\`，它可能包含敏感的历史、代码片段和命令日志。迁移时先停止在运行的任务并退出，再复制整个目录。不要只复制 exe。
+
+## 保存和更换密钥
+
+| 命令 | 用途 |
+|---|---|
+| `/auth` | 输入并保存，或替换已保存的 Key |
+| `/auth status` | 查看当前凭据来源及保存状态，不显示密钥，也不请求 DeepSeek |
+| `/auth temp` | 仅本次使用另一把 Key，保留磁盘上原来的密钥 |
+| `/auth clear` | 清除当前进程中的密钥和本体内保存的密钥。不会撤销 DeepSeek 平台上的 Key，也不改变外部环境变量 |
+
+启动时，显式传入进程的 `DEEPSEEK_API_KEY` 优先于本体内保存的值，环境变量本身不会被自动保存。如果换了 Key 后重启仍然使用旧值，先看 `/auth status`。不要在 `/auth` 后直接拼接密钥，避免它出现在普通输入记录中。
+
+密文位于 `nil.exe` 旁的 `data\credentials\deepseek.dpapi`。Nil 使用 [Windows DPAPI](https://learn.microsoft.com/zh-cn/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata) 的当前用户保护。换电脑或 Windows 账户后通常需要重新输入。若提示文件损坏或不可解密，确认自己能重新获取 Key 后，先用 `/auth clear` 清除旧密文，再执行 `/auth`。此机制不能防止以同一账户运行的其他程序解密文件，仍应保护好运行目录。
 
 ## 全屏操作
 

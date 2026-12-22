@@ -148,7 +148,7 @@ struct Command{const wchar_t* id;const wchar_t* hint;bool argument=false;};
 constexpr Command commands[]={
     {L"/help",L"帮助与快捷键"},{L"/sessions",L"会话列表 · 可加搜索词"},{L"/resume",L"恢复会话 ID",true},
     {L"/new",L"新建会话"},{L"/model",L"选择模型"},{L"/thinking",L"选择推理强度"},
-    {L"/auth",L"输入密钥 · clear 清除"},{L"/permissions",L"查看信任 · trust / revoke"},
+    {L"/auth",L"加密保存 · temp 临时 · status 状态 · clear 清除"},{L"/permissions",L"查看信任 · trust / revoke"},
     {L"/usage",L"用量统计"},{L"/context",L"上下文"},{L"/compact",L"压缩上下文"},{L"/window",L"上下文窗口"},
     {L"/session",L"当前会话"},{L"/tree",L"会话树"},{L"/show",L"查看节点",true},{L"/fork",L"从节点分支"},
     {L"/clone",L"克隆会话"},{L"/fork-from",L"从其他会话分支",true},{L"/view",L"查看会话 ID",true},
@@ -318,7 +318,7 @@ struct View {
             if(history.empty()||history.back()!=answer)history.push_back(answer);
             if(history.size()>200)history.erase(history.begin());
             log.add("user",answer);
-            pause=answer==L"/auth";
+            pause=answer==L"/auth"||answer==L"/auth temp";
         }
         log.anchor=-1;
     }
@@ -335,7 +335,7 @@ struct View {
                 return;
             }
         }
-        if(!modal&&t.rfind(L"/auth",0)==0&&t!=L"/auth"&&t!=L"/auth clear"){
+        if(!modal&&authPrefix(t)&&t!=L"/auth"&&t!=L"/auth clear"&&t!=L"/auth status"&&t!=L"/auth temp"){
             draft.set(L"/auth");note=L"请先提交 /auth，再单独输入密钥";return;
         }
         if(waiting)receive(t);
@@ -467,6 +467,12 @@ struct View {
         prompt=clip(prompt,w/3);
         cols=w-margin-width(prompt)-1;
         W input=hidden?W(draft.text.size(),L'•'):draft.text;
+        if(!hidden&&authPrefix(input)&&input.size()>5){
+            bool command=false;
+            for(W option:{L"/auth clear",L"/auth status",L"/auth temp"})
+                if(option.rfind(input,0)==0)command=true;
+            if(!command)input.replace(5,W::npos,W(input.size()-5,L'•'));
+        }
         auto rows=wrap(input,cols,true);
         int cursor=locate(rows,draft.pos);
         int count=min(max(1,h/3),int(rows.size()));
@@ -529,7 +535,7 @@ struct View {
             auto r=rows[start+n];
             W s=input.substr(r.begin,r.end-r.begin);
             bool empty=input.empty();
-            if(empty)s=clip(hidden?L"仅本次使用，输入已隐藏":modal?L"请输入回复":running?
+            if(empty)s=clip(hidden?L"输入已隐藏":modal?L"请输入回复":running?
                 L"继续输入，Enter 排队…":L"输入任务，或键入 / 查找命令…",cols);
             f.rows[edit+n]=panel+gap+mint+(n?W(width(prompt),' '):prompt)+(empty?muted:ink)+s;
         }

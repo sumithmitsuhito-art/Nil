@@ -19,6 +19,20 @@ W transcript(const Frame& f){
     return all;
 }
 int main(){
+    View auth;
+    auth.waiting=true;
+    auth.paste(L"  /AUTH sk-FAKE-CREDENTIAL");
+    if(transcript(auth.draw(88,25)).find(L"FAKE")!=W::npos)return 30;
+    auth.key(VK_RETURN,13);
+    if(!auth.waiting||!auth.history.empty()||auth.draft.text!=L"/auth")return 31;
+    auth.paste(L" temp");auth.key(VK_RETURN,13);
+    if(!auth.pause||auth.answer!=L"/auth temp")return 32;
+    auth.waiting=auth.modal=auth.hidden=true;
+    auth.paste(L"sk-FAKE-CREDENTIAL");
+    if(transcript(auth.draw(88,25)).find(L"FAKE")!=W::npos)return 33;
+    auth.key(VK_RETURN,13);
+    if(auth.history.size()!=1||auth.answer!=L"sk-FAKE-CREDENTIAL"||
+        transcript(auth.draw(88,25)).find(L"FAKE")!=W::npos)return 34;
     View selectView;
     selectView.state.model="deepseek-v4-pro";
     selectView.state.thinking="high";
