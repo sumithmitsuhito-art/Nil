@@ -36,6 +36,7 @@ bool skillCommand(Context&,const string&);
 string skillPrompt(Context&);
 void shutdownSkills(Context&);
 string runAgent(Context&, const string& prompt);
+string usageFooter(const Context&);
 }
 namespace nil {
 void initData();

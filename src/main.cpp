@@ -6,6 +6,7 @@
 #include <mutex>
 #include <sstream>
 #include <chrono>
+#include <vector>
 
 namespace nil {
 using std::runtime_error;
@@ -49,7 +50,7 @@ struct Console {
         return !w.empty()||!cancelled;
     }
 };
-static const char* help=R"(Nil 0.3.0   Windows / DeepSeek Messages
+static const char* help=R"(Nil 0.4.1   Windows / DeepSeek Messages
 nil [--cwd DIR] [--safe] [--plain] [--trust] [--no-session | --continue | --resume [ID]] [任务]
 nil [-p | --json] [--trust] [--cwd DIR] 任务
 nil doctor | --version | --help
@@ -62,6 +63,7 @@ nil doctor | --version | --help
 /tree [节点]  /show 节点  /fork [节点]  /clone  /fork-from ID
 /archive ID  /restore ID  /delete ID [confirm]  /export [confirm ]路径.md|路径.jsonl
 /compact [重点]  /window [tokens]  /retry
+全屏 Ctrl+T 切换思考显示，Ctrl+O 切换工具详情
 /skills  /agents  /jobs  /terminal  /diff  !命令  /quit
 )";
 static void fresh(Context& c){
@@ -104,7 +106,7 @@ int cli(int argc,wchar_t** argv){
     for(int i=1;i<argc;++i){
         string a=fs::path(argv[i]).u8string();
         if(a=="--help"||a=="--version"){
-            std::cout<<(a=="--help"?help:"Nil 0.3.0\n")<<(c.root/"data").u8string()<<"\n";return 0;
+            std::cout<<(a=="--help"?help:"Nil 0.4.1\n")<<(c.root/"data").u8string()<<"\n";return 0;
         }else if(a=="--cwd"&&i+1<argc)c.cwd=argv[++i];
         else if(a=="--plain")plain=true;
         else if(a=="--safe")c.safe=true;
@@ -141,14 +143,15 @@ int cli(int argc,wchar_t** argv){
     bool trusted=remember||grants.value(project,false);
     std::unique_ptr<Tui> screen;
     DWORD outMode{};
-    if(!single&&!plain&&console.interactive&&GetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE),&outMode)){
+    bool terminal=!single&&console.interactive&&GetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE),&outMode);
+    if(terminal&&!plain){
         screen=std::make_unique<Tui>([]{cancelled=true;});
         if(!screen->active())screen.reset();
     }
     if(screen){
         c.display=[&](const string& s,const string& role){screen->write(s,role);};
         c.progress=[&](string status){
-            string info=std::to_string(c.state.value("tokens",0))+" tokens";
+            string info=usageFooter(c);
             if(temp)info+=" · 临时";
             if(c.safe)info+=" · safe";
             if(c.key.empty())info+=" · /auth";
@@ -169,6 +172,10 @@ int cli(int argc,wchar_t** argv){
     if(!trusted&&single){std::cerr<<"需要项目授权 --trust\n";return 3;}
     c.state["trusted"]=trusted;
     std::mutex output;
+    if(events)c.display=[&](const string& text,const string& role){
+        std::lock_guard guard(output);
+        std::cout<<json{{"event","output"},{"role",role},{"text",text}}.dump(-1,' ',false,json::error_handler_t::replace)<<"\n"<<std::flush;
+    };
     c.emit=[&](string s){
         std::lock_guard guard(output);
         for(char& ch:s)if((unsigned char)ch<32&&ch!='\n'&&ch!='\r'&&ch!='\t')ch='?';
@@ -233,8 +240,22 @@ int cli(int argc,wchar_t** argv){
                     else throw runtime_error("请单独输入 /auth");
                     if(screen)c.emit(c.key.empty()?"已清除密钥\n":"已设置本次会话密钥\n");
                 }else if(cmd=="/model"||cmd=="/thinking"){
-                    if(cmd=="/thinking"&&!arg.empty()&&arg!="off"&&arg!="low"&&arg!="high"&&arg!="max")throw runtime_error("off|low|high|max");
                     auto& field=cmd=="/model"?c.model:c.thinking;
+                    if(arg.empty()&&terminal&&!screen){
+                        std::vector<string> options=cmd=="/model"?std::vector<string>{"deepseek-flash","deepseek-v4-pro"}:
+                                                                  std::vector<string>{"off","low","high","max"};
+                        string menu="当前 "+field+"\n";
+                        for(size_t i=0;i<options.size();++i)
+                            menu+=std::to_string(i+1)+". "+options[i]+(options[i]==field?" ✓\n":"\n");
+                        string choice;
+                        if(!ask(menu+"输入编号，回车保留当前设置 > ",choice))break;
+                        if(!choice.empty()){
+                            if(choice.size()!=1||choice[0]<'1'||size_t(choice[0]-'1')>=options.size())
+                                throw runtime_error("编号无效，已保留当前设置");
+                            arg=options[choice[0]-'1'];
+                        }
+                    }
+                    if(cmd=="/thinking"&&!arg.empty()&&arg!="off"&&arg!="low"&&arg!="high"&&arg!="max")throw runtime_error("off|low|high|max");
                     if(!arg.empty()){field=arg;conversationCommand(c,cmd,arg);}
                     c.emit(field+"\n");
                 }else if(cmd=="/permissions"){
@@ -272,7 +293,8 @@ int cli(int argc,wchar_t** argv){
                 if(cmd!="/retry")continue;
             }
             auto answer=runAgent(c,line);
-            if(events)std::cout<<json{{"event","done"},{"answer",answer},{"session",c.session}}.dump()<<"\n";
+            if(events)std::cout<<json{{"event","done"},{"answer",answer},{"session",c.session},
+                {"meter",c.state.value("meter",json::object())}}.dump()<<"\n";
             else if(single)std::cout<<answer<<"\n";
             else if(!screen)c.emit("\n");
             if(single)return 0;

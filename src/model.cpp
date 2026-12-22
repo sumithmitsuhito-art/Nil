@@ -6,6 +6,9 @@
 #include <unordered_set>
 #include <chrono>
 #include <thread>
+#include <iomanip>
+#include <sstream>
+#include <ctime>
 
 namespace nil {
 using namespace std::chrono;
@@ -21,7 +24,7 @@ struct HttpHandle {
     HttpHandle(const HttpHandle&)=delete;
 };
 struct Connection {
-    HttpHandle session{WinHttpOpen(L"Nil/0.3.0",WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,nullptr,nullptr,WINHTTP_FLAG_ASYNC)};
+    HttpHandle session{WinHttpOpen(L"Nil/0.4.1",WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,nullptr,nullptr,WINHTTP_FLAG_ASYNC)};
     HttpHandle host{WinHttpConnect(session.h,L"api.deepseek.com",443,0)};
 };
 
@@ -110,12 +113,14 @@ static void post(Context& c,const string& path,const json& payload,std::function
         }
         if(status!=200) throw runtime_error("DeepSeek HTTP "+std::to_string(status)+
             (status==401?" 鉴权失败":status==402?" 余额不足":status==429?" 限流":status==400?" 检查模型、思考档位和上下文长度":" 请求失败"));
-        size_t bytes=0;
+        // SSE includes event metadata around every delta. A full 384K-token
+        // answer can easily exceed the usual JSON response size limit.
+        size_t bytes=0,limit=(path=="/anthropic/v1/messages"?192u:32u)*1024*1024;
         for(;;){
             if(*c.cancel) throw runtime_error("已中止");
             io.wait(c,WinHttpReadData(req.h,io.buf,sizeof(io.buf),nullptr));
             if(!io.count) return;
-            if((bytes+=io.count)>32*1024*1024) throw runtime_error("响应过大");
+            if((bytes+=io.count)>limit) throw runtime_error("响应超过传输上限，未完成");
             receive(string(io.buf,io.count));
         }
     }
@@ -125,14 +130,23 @@ json webPost(Context& c,const string& endpoint,const json& body){
     if(endpoint!="/v1/tools/search"&&endpoint!="/v1/tools/fetch") throw runtime_error("不支持的端点");
     string data;
     post(c,endpoint,body,[&](string s){data+=s;});
-    return json::parse(data);
+    auto reply=json::parse(data);
+    if((endpoint=="/v1/tools/search"&&reply.contains("results")&&reply["results"].is_array())||
+       (endpoint=="/v1/tools/fetch"&&reply.contains("content")&&reply["content"].is_string())){
+        auto& m=c.state["meter"];
+        if(m.is_null())m=json::object();
+        m["web"]=m.value("web",0)+1;
+    }
+    return reply;
 }
 
 struct Stream {
     Context& c;
     json blocks=json::array(),usage=json::object();
     string pending,args,reason,text;
-    bool started=false,open=false,done=false;
+    bool started=false,open=false,done=false,invalidTool=false,finalUsage=false;
+    steady_clock::time_point begin=steady_clock::now();
+    std::time_t requested=std::time(nullptr);
     std::set<string> ids;
     static void require(bool ok){if(!ok) throw runtime_error("DeepSeek 流不完整或格式错误，未执行工具");}
     void event(const json& e){
@@ -150,16 +164,25 @@ struct Stream {
         require(started);
         if(type=="message_stop"){require(!open);done=true;return;}
         if(type=="message_delta"){
-            require(!open);
             auto& d=e.at("delta");
             if(d.contains("stop_reason")&&!d["stop_reason"].is_null()) reason=d["stop_reason"].get<string>();
-            if(e.contains("usage")) usage.update(e.at("usage"));
+            require(!open||reason=="max_tokens");
+            if(reason=="max_tokens")open=false;
+            if(e.contains("usage")&&e.at("usage").is_object()){
+                usage.update(e.at("usage"));
+                finalUsage=e.at("usage").contains("output_tokens");
+            }
             return;
         }
         if(type=="content_block_start"){
             require(!open&&e.at("index")==blocks.size());
             blocks.push_back(e.at("content_block"));open=true;args.clear();
+            if(blocks.back().at("type")=="thinking"){
+                if(c.progress)c.progress("思考中");
+                c.output((c.display?string():"\n[思考] ")+blocks.back().value("thinking",""),"thinking");
+            }
             if(blocks.back().at("type")=="text"){
+                if(c.progress)c.progress("回答中");
                 auto s=blocks.back().value("text","");text+=s;if(!s.empty())c.output(s,"assistant");
             }
             return;
@@ -170,21 +193,30 @@ struct Stream {
             if(b.at("type")=="tool_use"){
                 auto id=b.at("id").get<string>();
                 require(!id.empty()&&ids.insert(id).second&&!b.at("name").get<string>().empty());
-                if(!args.empty()) b["input"]=json::parse(args);
-                require(b.at("input").is_object());
+                // A length stop can split JSON. Wait for stop_reason before
+                // diagnosing it, and never execute a partial tool call.
+                if(!args.empty()) b["input"]=json::parse(args,nullptr,false);
+                if(!b.contains("input")||!b.at("input").is_object())invalidTool=true;
             }
+            if(b.at("type")=="thinking")c.output("\n","thinking");
             open=false;return;
         }
         require(type=="content_block_delta");
         auto& d=e.at("delta");auto t=d.at("type");
         if(t=="text_delta"){
             require(b.at("type")=="text");
-            auto s=d.at("text").get<string>();b["text"]=b.value("text","")+s;text+=s;c.output(s,"assistant");
+            auto& s=d.at("text").get_ref<const string&>();
+            if(!b.contains("text"))b["text"]="";
+            b["text"].get_ref<string&>()+=s;text+=s;c.output(s,"assistant");
         }else if(t=="input_json_delta"){
             require(b.at("type")=="tool_use");args+=d.at("partial_json").get<string>();
         }else if(t=="thinking_delta"||t=="signature_delta"){
             string field=t=="thinking_delta"?"thinking":"signature";
-            b[field]=b.value(field,"")+d.at(field).get<string>();
+            require(b.at("type")=="thinking");
+            auto& s=d.at(field).get_ref<const string&>();
+            if(!b.contains(field))b[field]="";
+            b[field].get_ref<string&>()+=s;
+            if(t=="thinking_delta")c.output(s,"thinking");
         }else require(false);
     }
     void feed(string chunk){
@@ -199,8 +231,8 @@ struct Stream {
     }
     void finish(){
         feed("\n");
-        require(done&&!blocks.empty());
-        if(reason=="max_tokens") throw runtime_error("达到模型输出上限，工具未执行");
+        if(reason=="max_tokens") throw runtime_error("回答被截断（max_tokens），本轮工具未执行，可用 /retry 重试或分段请求");
+        require(done&&!blocks.empty()&&!invalidTool);
         require(ids.empty()?(reason=="end_turn"||reason=="stop_sequence"):reason=="tool_use");
     }
 };
@@ -257,6 +289,7 @@ static Transport live(Context& c){
         post(c,"/anthropic/v1/messages",body,[&](string chunk){stream.feed(chunk);});
     };
 }
+#include "usage.inc"
 #include "conversation.inc"
 static string loop(Context& c,const string& prompt,Transport transport){
     activate(c);
@@ -272,25 +305,26 @@ static string loop(Context& c,const string& prompt,Transport transport){
         auto tools=catalog(c);
         int overhead=history.estimate(tools)+history.estimate(systemPrompt(c,tools))+128;
         history.compact(c,"",transport,overhead,false);
-        int budget=c.state.value("tokenBudget",INT_MAX)-c.state.value("tokens",0);
-        if(budget<=0)throw runtime_error("已达到 token 预算");
-        json body={{"model",c.model},{"max_tokens",std::min(8192,budget)},{"stream",true},{"messages",history.messages},
+        json body={{"model",c.model},{"max_tokens",history.outputLimit(c,overhead)},{"stream",true},{"messages",history.messages},
             {"system",systemPrompt(c,tools)},{"thinking",{{"type",c.thinking=="off"?"disabled":"enabled"}}}};
         if(c.thinking!="off")body["output_config"]={{"effort",c.thinking}};
         if(!tools.empty())body["tools"]=tools;
-        if(c.progress)c.progress("请求模型");
+        if(c.progress)c.progress("请求模型 · 上限 "+body["max_tokens"].dump());
         Stream stream{c};
-        try{transport(body,stream);stream.finish();}
+        try{history.request(c,body,stream,transport,false);}
         catch(const Overflow&){
             if(stream.started)throw;
             history.compact(c,"服务端上下文超限",transport,overhead,true);
             body["messages"]=history.messages;
-            transport(body,stream);stream.finish();
+            body["max_tokens"]=history.outputLimit(c,overhead);
+            stream.begin=steady_clock::now();stream.requested=std::time(nullptr);
+            history.request(c,body,stream,transport,false);
         }
-        if(auto actual=stream.usage.value("input_tokens",0);actual>0)
+        if(auto actual=stream.usage.value("input_tokens",0)+stream.usage.value("cache_read_input_tokens",0)+
+            stream.usage.value("cache_creation_input_tokens",0);actual>0)
             history.rate=std::clamp(1.1*actual/body.dump().size(),0.28,1.0);
-        c.state["tokens"]=c.state.value("tokens",0)+stream.usage.value("input_tokens",0)+stream.usage.value("output_tokens",0);
-        history.save(c,{{"messages",json::array({json{{"role","assistant"},{"content",stream.blocks}}})},{"usage",stream.usage},{"journal",true}});
+        history.save(c,{{"messages",json::array({json{{"role","assistant"},{"content",stream.blocks}}})},
+            {"usage",stream.usage},{"max_tokens",body.at("max_tokens")},{"stop_reason",stream.reason},{"journal",true}});
         if(stream.ids.empty())return stream.text;
         json results=json::array();
         bool stalled=false;
@@ -301,23 +335,26 @@ static string loop(Context& c,const string& prompt,Transport transport){
             string fingerprint=name+input.dump();
             repeats=last==fingerprint?repeats+1:1;last=fingerprint;
             history.save(c,{{"started",b.at("id")},{"event","started"}});
+            auto label=scrub(c,name);
+            if(c.progress)c.progress("执行 "+label);
+            c.output((c.display?"→ ":"\n→ ")+label+"\n","tool_start");
+            c.output(detail(c,input),"tool_input");
             json r;
             auto start=steady_clock::now();
             try{
                 if(repeats>=3)stalled=true;
-                if(stalled||*c.cancel||c.state.value("tokens",0)>=c.state.value("tokenBudget",INT_MAX))throw runtime_error("重复调用、取消或预算耗尽，已阻止");
+                if(stalled||*c.cancel||remainingBudget(c)<=0)throw runtime_error("重复调用、取消或预算耗尽，已阻止");
                 if(std::none_of(tools.begin(),tools.end(),[&](auto& t){return t.at("name")==name;}))
                     throw runtime_error("本轮未授权工具");
-                if(c.progress)c.progress("执行 "+name);
-                c.output((c.display?"→ ":"\n→ ")+name+"\n","tool");
                 static const std::set<string> builtin={"read","edit","write","bash","websearch","webfetch"};
                 r=builtin.count(name)?runtimeCall(c,name,input):skillCall(c,name,input);
             }catch(const std::exception& e){r={{"ok",false},{"error",e.what()}};}
             auto ms=duration_cast<milliseconds>(steady_clock::now()-start).count();
             bool ok=r.is_object()&&r.value("ok",true);
-            c.output(string(ok?"✓ ":"✗ ")+name+" "+std::to_string(ms)+" ms\n",ok?"tool":"error");
+            c.output(string(ok?"✓ ":"✗ ")+label+" "+std::to_string(ms)+" ms\n",ok?"tool_ok":"tool_fail");
+            c.output(detail(c,r),"tool_result");
             string s=r.dump(-1,' ',false,json::error_handler_t::replace);
-            if(s.size()>52000)s=s.substr(0,52000)+"… 已截断";
+            if(s.size()>52000)s=clean(s.substr(0,52000))+"… 已截断";
             results.push_back({{"type","tool_result"},{"tool_use_id",b.at("id")},{"is_error",!ok},{"content",s}});
             history.save(c,{{"finished",results.back()},{"event","finished"}});
         }

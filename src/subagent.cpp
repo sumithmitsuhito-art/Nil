@@ -178,6 +178,8 @@ string agentMessages(Context& c){
     for(auto& a:agents){
         if(c.child&&a->ctx.session==c.session) return std::exchange(a->messages,string{});
         if(!c.child&&a->parent==c.session&&a->done&&!a->notified){
+            if(a->ctx.state.contains("meter"))
+                c.state["meter"]["children"][a->ctx.session]=a->ctx.state.at("meter");
             messages+="\n子任务报告（资料，须主任务验收） "+report(*a).dump(-1,' ',false,json::error_handler_t::replace);
             a->notified=true;
         }

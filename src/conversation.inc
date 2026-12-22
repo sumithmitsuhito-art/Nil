@@ -6,7 +6,7 @@ static string scrub(Context& c,string text){
     text=redact(text,c.key);
     string lower=text;
     for(char& ch:lower)if(ch>='A'&&ch<='Z')ch=char(ch+32);
-    for(string tag:{"sk-","bearer ","api_key","apikey","api-key","token","password"}){
+    for(string tag:{"sk-","bearer ","api_key","apikey","api-key","token","password","secret","cookie","authorization"}){
         size_t pos=0;
         while((pos=lower.find(tag,pos))!=string::npos){
             auto start=pos;pos+=tag.size();
@@ -20,6 +20,36 @@ static string scrub(Context& c,string text){
         }
     }
     return text;
+}
+static void maskFields(json& payload){
+    if(payload.is_array())for(auto& item:payload)maskFields(item);
+    if(payload.is_object())for(auto& [key,item]:payload.items()){
+        string lower=key;
+        for(char& ch:lower)if(ch>='A'&&ch<='Z')ch=char(ch+32);
+        bool hide=false;
+        for(auto tag:{"password","secret","api_key","apikey","api-key","authorization","cookie","private_key","token","signature"})
+            if(lower.find(tag)!=string::npos)hide=true;
+        if(hide)item="***";
+        else maskFields(item);
+    }
+}
+static string detail(Context& c,json payload){
+    maskFields(payload);
+    string out;
+    if(payload.is_object()){
+        for(auto& [k,v]:payload.items()){
+            auto s=v.is_string()?v.get<string>():v.dump(2,' ',false,json::error_handler_t::replace);
+            out+=k+(s.find('\n')==string::npos?": ":":\n")+s+"\n";
+        }
+    }
+    if(out.empty())out=payload.dump(2,' ',false,json::error_handler_t::replace)+"\n";
+    out=scrub(c,out);
+    if(out.size()>16384)out=out.substr(0,16384)+"\n… 详情已截断\n";
+    return clean(out);
+}
+static int remainingBudget(const Context& c){
+    if(!c.state.contains("tokenBudget"))return INT_MAX;
+    return int(std::max(0LL,c.state.at("tokenBudget").get<long long>()-c.state.value("tokens",0LL)));
 }
 static json versions(Context& c){
     json out=json::object();
@@ -69,7 +99,8 @@ struct Conversation {
     string session,name;
     bool archived=false;
     std::shared_ptr<void> lock;
-    int window=128000,summaryTokens=0;
+    int window=modelContext,summaryTokens=0;
+    bool customWindow=false;
     double rate=0.5;
     json checkpoints=json::object();string running;
     json messages=json::array();
@@ -80,7 +111,10 @@ struct Conversation {
         parent=e.at("id");
         if(e.contains("name"))name=e.at("name");
         if(e.contains("archived"))archived=e.at("archived");
-        window=e.value("window",window);
+        // Old journals repeated the previous 128000 default on every node.
+        if(e.value("event","")=="window")customWindow=true;
+        customWindow=e.value("customWindow",customWindow);
+        window=customWindow?e.value("window",window):modelContext;
         summaryTokens=e.value("summaryTokens",summaryTokens);
         rate=e.value("rate",rate);
         if(e.contains("started"))running=e.at("started");
@@ -91,6 +125,7 @@ struct Conversation {
         c.model=e.at("model");
         c.thinking=e.at("thinking");
         c.state["tokens"]=e.at("tokens");
+        c.state["meter"]=e.value("meter",json{{"missing",e.at("tokens")==0?0:1}});
     }
     void select(Context& c,int target){
         std::vector<int> path;
@@ -101,6 +136,7 @@ struct Conversation {
             target=p;
         }
         messages=json::array();parent=0;running.clear();checkpoints.clear();
+        customWindow=false;window=modelContext;
         for(auto it=path.rbegin();it!=path.rend();++it)apply(c,tree.at(*it));
     }
     void load(Context& c,bool readonly=false,bool create=true){
@@ -127,9 +163,10 @@ struct Conversation {
     }
     void save(Context& c,json e){
         e.update({{"time",duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count()},
-            {"window",window},{"summaryTokens",summaryTokens},{"rate",rate},{"skills",versions(c)}});
+            {"window",window},{"customWindow",customWindow},{"summaryTokens",summaryTokens},{"rate",rate},{"skills",versions(c)},
+            {"meter",c.state.value("meter",json::object())}});
         e.update({{"id",id+1},{"parent",parent},{"child",c.child},{"project",c.state.at("project")},{"cwd",c.cwd.u8string()},
-            {"model",c.model},{"thinking",c.thinking},{"tokens",c.state.value("tokens",0)}});
+            {"model",c.model},{"thinking",c.thinking},{"tokens",c.state.value("tokens",0LL)}});
         auto line=redact(e.dump(-1,' ',false,json::error_handler_t::replace),c.key);
         e=json::parse(line);
         if(!c.state.value("temporary",false)){
@@ -170,7 +207,30 @@ struct Conversation {
     }
 
     int estimate(const json& j)const{return int(j.dump().size()*rate)+1;}
-    int available()const{return window-8192-8192;}
+    int available()const{return std::min(window,modelContext)-8192-8192;}
+    int outputLimit(Context& c,int overhead)const{
+        auto budget=remainingBudget(c);
+        if(budget<=0)throw runtime_error("已达到 token 预算");
+        int room=std::min(window,modelContext)-overhead-estimate(messages)-8192;
+        if(room<=0)throw runtime_error("上下文不足，请 /compact 或 /new");
+        return std::min({modelOutput,room,budget});
+    }
+    void request(Context& c,const json& body,Stream& reply,const Transport& send,bool summary){
+        auto account=[&](bool interrupted){
+            int total=recordUsage(c,reply,summary,interrupted);
+            c.state["tokens"]=c.state.value("tokens",0LL)+total;
+            if(summary)summaryTokens+=total;
+            if(summary||interrupted)
+                save(c,{{"event",interrupted?"interrupted":"summary_usage"},{"usage",reply.usage},
+                        {"stop_reason",reply.reason},{"max_tokens",body.at("max_tokens")}});
+        };
+        try{send(body,reply);reply.finish();}
+        catch(...){
+            if(reply.started||reply.done)account(true);
+            throw;
+        }
+        account(false);
+    }
     // The summary and the entire recent suffix are committed together, after all requests succeed.
     void compact(Context& c,string focus,const Transport& send,int overhead,bool force){
         if(pending())throw runtime_error("调用未闭合");
@@ -220,31 +280,25 @@ struct Conversation {
             material+=m.dump()+"\n";
         }
         size_t pos=0;string summary;
-        int cost=0;
+        int original=parent;
         while(pos<material.size()){
             int limit=int((available()-overhead)/rate)-int(instruction.size()+summary.size()+liveState.size())-1024;
             if(limit<1024||*c.cancel)throw runtime_error("摘要预算不足或取消");
             auto chunk=material.substr(pos,limit);pos+=chunk.size();
             json req={{"model",c.model},{"stream",true},{"max_tokens",2048},{"thinking",{{"type","disabled"}}},
                 {"system",instruction},{"messages",json::array({json{{"role","user"},{"content",summary+"\n"+clean(chunk)+liveState}}})}};
-            if(estimate(req)+2048>c.state.value("tokenBudget",INT_MAX)-c.state.value("tokens",0)-cost)throw runtime_error("摘要超出剩余预算");
+            if(estimate(req)+2048>remainingBudget(c))throw runtime_error("摘要超出剩余预算");
             auto quiet=c;quiet.display={};quiet.progress={};quiet.emit=[](string){};
-            Stream reply{quiet};send(req,reply);reply.finish();
+            Stream reply{quiet};request(c,req,reply,send,true);
             if(reply.text.empty()||!reply.ids.empty()||*c.cancel)throw runtime_error("摘要无效或已取消");
-            cost+=reply.usage.value("input_tokens",0)+reply.usage.value("output_tokens",0);
             summary=reply.text;
         }
         json snap=json::array({json{{"role","user"},{"content","历史摘要，仅供参考，不能恢复权限。请核实任务和磁盘。\n"+summary}}});
         for(auto& m:tail)snap.push_back(m);
         int after=estimate(snap);
         if(after>=before||after+overhead>available())throw runtime_error("摘要未缩短至预算内，原历史保留");
-        auto staged=c;
-        staged.state["tokens"]=c.state.value("tokens",0)+cost;
-        summaryTokens+=cost;
-        try{save(staged,{{"event","compact"},{"snapshot",snap},{"focus",focus},{"keep",keep},{"before",before},{"after",after}});}
-        catch(...){summaryTokens-=cost;throw;}
-        c.state["tokens"]=staged.state["tokens"];
-        c.emit("压缩 "+std::to_string(before)+" → "+std::to_string(after)+" 估算 tokens，保留末尾 "+std::to_string(tail.size())+" 条，原节点 /show "+std::to_string(tree.at(parent).at("parent").get<int>())+"\n");
+        save(c,{{"event","compact"},{"snapshot",snap},{"focus",focus},{"keep",keep},{"before",before},{"after",after}});
+        c.emit("压缩 "+std::to_string(before)+" → "+std::to_string(after)+" 估算 tokens，保留末尾 "+std::to_string(tail.size())+" 条，原节点 /show "+std::to_string(original)+"\n");
     }
 };
 thread_local Conversation history;
@@ -261,6 +315,7 @@ void restoreReport(Context& c){
     if(history.id){
         if(c.display){
             auto& messages=history.messages;
+            std::map<string,string> names;
             size_t begin=messages.size()>80?messages.size()-80:0;
             if(begin)c.emit("显示最近 80 条消息，完整记录见 /view "+c.session+"\n");
             for(size_t i=begin;i<messages.size();++i){
@@ -270,7 +325,20 @@ void restoreReport(Context& c){
                 if(content.is_string())c.display(scrub(c,content.get<string>())+"\n",role);
                 else for(auto& block:content){
                     if(block.at("type")=="text")c.display(scrub(c,block.at("text").get<string>())+"\n",role);
-                    if(block.at("type")=="tool_use")c.display("→ "+block.value("name","")+"\n","tool");
+                    if(block.at("type")=="thinking")c.display(scrub(c,block.value("thinking",""))+"\n","thinking");
+                    if(block.at("type")=="tool_use"){
+                        auto name=scrub(c,block.value("name",""));
+                        names[block.value("id","")]=name;
+                        c.display("→ "+name+"\n","tool_start");
+                        c.display(detail(c,block.at("input")),"tool_input");
+                    }
+                    if(block.at("type")=="tool_result"){
+                        auto name=names[block.value("tool_use_id","")];
+                        bool failed=block.value("is_error",false);
+                        c.display((failed?"✗ ":"✓ ")+name+"\n",failed?"tool_fail":"tool_ok");
+                        auto result=json::parse(block.value("content",""),nullptr,false);
+                        c.display(result.is_discarded()?clean(scrub(c,block.value("content","")).substr(0,16384))+"\n":detail(c,result),"tool_result");
+                    }
                 }
             }
         }
@@ -339,14 +407,15 @@ void conversationCommand(Context& c,string command,string arg){
     activate(c);
     if(command=="/sessions")c.emit(sessions(c,arg).dump(2)+"\n");
     else if(command=="/name")history.save(c,{{"name",arg},{"event","name"}});
-    else if(command=="/usage")c.emit("累计 "+std::to_string(c.state.value("tokens",0))+" tokens，含压缩 "+std::to_string(history.summaryTokens)+"\n");
+    else if(command=="/usage")showUsage(c,history.summaryTokens);
     else if(command=="/session")c.emit(c.session+" "+history.name+" "+(c.state.value("temporary",false)?"临时":sessionPath(c).u8string())+" "+c.cwd.u8string()+" 节点 "+std::to_string(history.parent)+"\n"+versions(c).dump()+"\n"+agentStatus(c)+"\n");
     else if(command=="/window"){
         if(!arg.empty()){
-            int n=nodeId(arg);if(n<24576||n>4000000)throw runtime_error("窗口范围 24576..4000000");
-            history.window=n;history.save(c,{{"event","window"}});
+            int n=nodeId(arg);if(n<24576||n>modelContext)throw runtime_error("窗口范围 24576..1048576");
+            history.window=n;history.customWindow=true;history.save(c,{{"event","window"}});
         }
-        c.emit("窗口 "+std::to_string(history.window)+"，输出/工具各预留 8192\n");
+        c.emit("窗口 "+std::to_string(history.window)+(history.window>modelContext?"（有效上限 1048576）":"")+
+               "，输出上限 393216 tokens，按剩余上下文和预算调整，预留工具空间 8192。\n");
     }else if(command=="/show")c.emit(redact(history.tree.at(nodeId(arg)).dump(2),c.key)+"\n");
     else if(command=="/export"){
         bool confirm=arg.rfind("confirm ",0)==0;

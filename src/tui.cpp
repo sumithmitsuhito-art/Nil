@@ -19,7 +19,8 @@ W wide(const string& s){
     int n=MultiByteToWideChar(CP_UTF8,0,s.data(),int(s.size()),nullptr,0);
     W w(n,0);
     if(n)MultiByteToWideChar(CP_UTF8,0,s.data(),int(s.size()),w.data(),n);
-    for(auto& ch:w)if((ch<32&&ch!=10&&ch!=13&&ch!=9)||(ch>=127&&ch<=159))ch=L'�';
+    for(auto& ch:w)if((ch<32&&ch!=10&&ch!=13&&ch!=9)||(ch>=127&&ch<=159)||
+        (ch>=0x202a&&ch<=0x202e)||(ch>=0x2066&&ch<=0x2069))ch=L'�';
     return w;
 }
 string utf(const W& w){
@@ -88,6 +89,15 @@ W flat(W w){
     for(auto& ch:w)if(ch<32)ch=' ';
     return w;
 }
+// Avoid showing a partial price or token count as if it were the full value.
+W footerRow(W& remaining,int room,bool last){
+    if(width(remaining)<=room){W row;row.swap(remaining);return row;}
+    auto cut=clip(remaining,room+(last?1:3)).rfind(L" · ");
+    if(cut==W::npos){W row=clip(remaining,room-1);remaining.clear();return row+L"…";}
+    W row=remaining.substr(0,cut);
+    remaining.erase(0,cut+3);
+    return last?row+L" …":row;
+}
 struct Row{int begin,end;};
 vector<Row> wrap(const W& w,int cols,bool editor=false){
     vector<Row> r;
@@ -137,7 +147,7 @@ const W reset=L"\x1b[0m",ink=L"\x1b[38;2;220;230;240m",mint=L"\x1b[38;2;94;234;2
 struct Command{const wchar_t* id;const wchar_t* hint;bool argument=false;};
 constexpr Command commands[]={
     {L"/help",L"帮助与快捷键"},{L"/sessions",L"会话列表 · 可加搜索词"},{L"/resume",L"恢复会话 ID",true},
-    {L"/new",L"新建会话"},{L"/model",L"查看或切换模型"},{L"/thinking",L"推理强度  off / low / high / max"},
+    {L"/new",L"新建会话"},{L"/model",L"选择模型"},{L"/thinking",L"选择推理强度"},
     {L"/auth",L"输入密钥 · clear 清除"},{L"/permissions",L"查看信任 · trust / revoke"},
     {L"/usage",L"用量统计"},{L"/context",L"上下文"},{L"/compact",L"压缩上下文"},{L"/window",L"上下文窗口"},
     {L"/session",L"当前会话"},{L"/tree",L"会话树"},{L"/show",L"查看节点",true},{L"/fork",L"从节点分支"},
@@ -154,16 +164,23 @@ struct Line {
     string role;
     W text;
     bool first=false,code=false;
+    size_t row=0;
 };
 struct Log {
     std::deque<Line> lines;
     vector<W> cache;
     int cols=0,anchor=-1,page=1;
-    size_t cached=0,units=0;
+    size_t cached=0,units=0,turn=0;
+    bool thinking=true,details=true;
+    void toggle(bool& visible){
+        visible=!visible;
+        cols=0;
+    }
     void add(const string& role,const W& text){
         if(text.empty())return;
-        if(lines.empty()||lines.back().role!=role||role=="user"){
+        if(lines.empty()||lines.back().role!=role||role=="user"||role=="tool_start"){
             if(!lines.empty()&&lines.back().text.empty())lines.pop_back();
+            if(role=="user")turn=lines.size();
             lines.push_back({role,L"",true});
         }
         for(auto c:text){
@@ -175,42 +192,74 @@ struct Log {
             }else if(c==9){l.text+=L"    ";units+=4;}
             else{l.text+=c;++units;}
         }
-        if(lines.size()>16000||units>2000000){
-            while(lines.size()>1&&(lines.size()>12000||units>1500000)){
+        // Only trim prior turns. A single streamed response can exceed the history budget.
+        if(turn&&(lines.size()>16000||units>2000000)){
+            while(turn&&(lines.size()>12000||units>1500000)){
                 units-=lines.front().text.size();lines.pop_front();
+                --turn;
             }
-            if(lines.front().text.size()>2000000){
-                lines.front().text.erase(0,lines.front().text.size()-1500000);
-                units=1500000;
-            }
+            lines.front().first=true;
             cached=0;cache.clear();
             if(anchor>=0)anchor=0;
         }
     }
     // Cache complete logical lines. Only the unfinished tail changes while streaming.
     void layout(int w){
-        if(w!=cols){cols=w;cached=0;cache.clear();}
+        size_t pinned=lines.size();
+        if(w!=cols){
+            // Preserve the logical line under the viewport when folding or resizing.
+            if(anchor>=0&&cached){
+                pinned=0;
+                while(pinned<cached&&lines[pinned+1].row<=size_t(anchor))++pinned;
+            }
+            cols=w;cached=0;cache.clear();
+        }
         int pad=cols>=30?3:1;
         for(size_t i=cached;i<lines.size();++i){
             auto& l=lines[i];
-            if(l.first){
-                if(i)cache.emplace_back();
-                W label=l.role=="user"?sky+L"你":l.role=="assistant"?mint+L"Nil":
-                    l.role=="tool"?gold+L"工具":l.role=="error"?red+L"错误":muted+L"系统";
-                cache.push_back(W(pad,' ')+bold+label);
-            }
-            bool fence=l.text.rfind(L"```",0)==0;
-            W color=l.role=="error"?red:l.role=="system"||l.role=="tool"?muted:ink;
+            l.row=cache.size();
+            if(i==pinned)anchor=int(l.row);
+            render(l,pad,i+1<lines.size());
+            if(i+1<lines.size()){cached=i+1;fixed=cache.size();}
+        }
+    }
+    void render(const Line& l,int pad,bool complete){
+        const auto& role=l.role;
+        bool thought=role=="thinking",detail=role=="tool_input"||role=="tool_result";
+        bool status=role=="tool_ok"||role=="tool_fail";
+        if(detail&&!details)return;
+        W indent(pad,' ');
+        if(l.first&&!status){
+            if(!cache.empty()&&!detail&&role!="usage")cache.emplace_back();
+            W label=role=="user"?sky+L"你":role=="assistant"?mint+L"Nil":
+                thought?muted+(thinking?L"思考":L"思考 · 已折叠"):
+                role=="tool"||role=="tool_start"?gold+L"工具":
+                detail?muted+(role=="tool_input"?L"参数":L"结果"):
+                role=="usage"?sky+L"本次用量":role=="error"?red+L"错误":muted+L"系统";
+            W hint=thought?L"Ctrl+T":role=="tool_start"?L"Ctrl+O":L"";
+            W action=thought?(thinking?L"折叠":L"展开"):(details?L"折叠详情":L"展开详情");
+            if(!hint.empty()&&cols>=30)label+=muted+L"   "+hint+L" "+action;
+            if(thought&&!thinking&&cols<30)label=muted+L"思考 …";
+            cache.push_back(indent+bold+label);
+        }
+        if((thought&&!thinking)||(!complete&&l.text.empty()))return;
+        bool fence=l.text.rfind(L"```",0)==0;
+        W color=ink;
+        if(role=="error"||role=="tool_fail")color=red+bold;
+        else if(role=="tool_ok")color=mint+bold;
+        else if(role=="tool_start")color=gold+bold;
+        else if(role=="usage")color=sky;
+        else if(thought||role=="system"||role=="tool")color=muted;
+        else if(!detail){
             if(fence)color=sky;
             else if(l.text.rfind(L"+",0)==0)color=mint;
             else if(l.text.rfind(L"-",0)==0&&l.text.rfind(L"- ",0)!=0)color=red;
             else if(l.code)color=sky;
             else if(l.text.rfind(L"#",0)==0)color=bold+ink;
-            W prefix=(l.code||fence?panel:L"")+W(pad,' ')+color;
-            if(!l.text.empty()||i+1<lines.size())
-                for(auto r:wrap(l.text,max(2,cols-pad-1)))cache.push_back(prefix+l.text.substr(r.begin,r.end-r.begin));
-            if(i+1<lines.size()){cached=i+1;fixed=cache.size();}
         }
+        if(thought||detail){indent+=muted+L"│ ";pad+=2;}
+        W prefix=(detail||l.code||fence?panel:L"")+indent+color;
+        for(auto r:wrap(l.text,max(2,cols-pad-1)))cache.push_back(prefix+l.text.substr(r.begin,r.end-r.begin));
     }
     size_t fixed=0;
     void invalidateTail(){cache.resize(cached?fixed:0);}
@@ -231,11 +280,21 @@ struct View {
     int back=0,choice=0,cols=50;
     bool dismissed=false,hidden=false,modal=false,running=false,waiting=false,quit=false,pause=false;
     W answer,note;
+    W picker,current;
     ULONGLONG started=0;
     std::function<void()> cancel;
 
     vector<Command> menu() const{
         vector<Command> v;
+        if(picker==L"/thinking")return {
+            {L"off",L"关闭推理"},{L"low",L"轻量推理"},
+            {L"high",L"深入推理"},{L"max",L"最高强度"}};
+        if(picker==L"/model"){
+            v={{L"deepseek-flash",L"快速响应"},{L"deepseek-v4-pro",L"复杂任务"}};
+            if(!current.empty()&&current!=v[0].id&&current!=v[1].id)
+                v.push_back({current.c_str(),L"自定义模型"});
+            return v;
+        }
         const auto& t=draft.text;
         if(modal||dismissed||t.empty()||t[0]!='/'||t.find_first_of(L" \n")!=W::npos)return v;
         W q=t.substr(1);
@@ -265,6 +324,17 @@ struct View {
     }
     void submit(){
         auto& t=draft.text;
+        if(waiting&&!modal&&t.size()&&t[0]=='/'){
+            auto cmd=t.substr(0,t.find_last_not_of(L" ")+1);
+            if(cmd==L"/model"||cmd==L"/thinking"){
+                picker=cmd;
+                current=flat(wide(cmd==L"/model"?state.model:state.thinking));
+                draft={};back=0;changed();
+                auto opts=menu();
+                for(int i=0;i<int(opts.size());++i)if(current==opts[i].id)choice=i;
+                return;
+            }
+        }
         if(!modal&&t.rfind(L"/auth",0)==0&&t!=L"/auth"&&t!=L"/auth clear"){
             draft.set(L"/auth");note=L"请先提交 /auth，再单独输入密钥";return;
         }
@@ -277,6 +347,7 @@ struct View {
         draft={};back=0;changed();
     }
     void paste(const W& s){
+        if(!picker.empty())return;
         W w;
         wchar_t last=0;
         for(auto c:s){
@@ -292,6 +363,24 @@ struct View {
         auto& t=draft.text;auto& p=draft.pos;
         auto options=menu();
         note.clear();
+        if(!picker.empty()){
+            if(k==VK_ESCAPE||(ctrl&&k=='C')){
+                picker.clear();changed();
+            }else if(k==VK_UP||k==VK_DOWN){
+                int n=int(options.size());
+                choice=(choice+n+(k==VK_UP?-1:1))%n;
+            }else if(k==VK_RETURN&&!ctrl&&!shift){
+                receive(picker+L" "+options[choice].id);
+                picker.clear();changed();
+            }
+            return;
+        }
+        if(ctrl&&(k=='T'||k=='O')){
+            bool& visible=k=='T'?log.thinking:log.details;
+            log.toggle(visible);
+            note=W(k=='T'?L"思考":L"工具详情")+(visible?L"已展开":L"已折叠");
+            return;
+        }
         if(k==VK_PRIOR||k==VK_NEXT){
             log.scroll(max(1,log.page-1)*(k==VK_PRIOR?-1:1));return;
         }
@@ -323,6 +412,9 @@ struct View {
         }
         if((k==VK_RETURN||k==VK_TAB)&&!shift&&!ctrl&&!options.empty()){
             auto cmd=options[choice];
+            if(k==VK_RETURN&&waiting&&(W(cmd.id)==L"/model"||W(cmd.id)==L"/thinking")){
+                draft.set(cmd.id);submit();return;
+            }
             if(k==VK_TAB||cmd.argument||t!=cmd.id){
                 draft.set(W(cmd.id)+(cmd.argument||k==VK_TAB&&W(cmd.id)!=L"/auth"?L" ":L""));changed();dismissed=true;return;
             }
@@ -380,7 +472,11 @@ struct View {
         int count=min(max(1,h/3),int(rows.size()));
         int start=max(0,cursor-count+1);
         int edit=h-1-count;
-        int bar=edit-(h>=7);
+        W remaining=flat(wide(state.footer));
+        int room=w-margin;
+        W info=footerRow(remaining,room,h<10);
+        W rest=h>=10?footerRow(remaining,room,true):L"";
+        int bar=picker.empty()?edit-(h>=7)-!rest.empty():edit;
         auto opts=menu();
         int popup=min({int(opts.size()),5,max(0,bar-2)});
         if(!popup&&!opts.empty()&&bar>1)popup=1;
@@ -393,7 +489,7 @@ struct View {
             int y=3+int(log.cache.size());
             f.rows[y]=gap+mint+clip(L"从这里开始",w-margin);
             int i=0;
-            for(auto s:{L"/sessions    查找最近会话",L"/model       查看当前模型",L"/help        查看命令和快捷键"})
+            for(auto s:{L"/sessions    查找最近会话",L"/model       选择模型",L"/help        查看命令和快捷键"})
                 f.rows[y+2+i++]=gap+muted+clip(s,w-margin);
         }
         int offset=max(0,choice-popup+1);
@@ -401,15 +497,34 @@ struct View {
             auto cmd=opts[offset+i];
             bool sel=offset+i==choice;
             W id=cmd.id;
+            if(!picker.empty()){
+                W label=id;
+                if(picker==L"/model"&&room<24&&offset+i<2)label=offset+i?L"Pro":L"Flash";
+                W marker=id==current?(room>=24?L"当前  ":L"✓ "):(room>=24?L"      ":L"  ");
+                W name=(sel?L"› ":L"  ")+marker+label;
+                f.rows[bar-popup+i]=(sel?selected:panel)+gap+(sel?mint:ink)+clip(name,room)
+                    +muted+clip(W(L"  ")+cmd.hint,room-width(name));
+                continue;
+            }
             W name=id+W(max(1,14-int(id.size())),' ');
             f.rows[bar-popup+i]=(sel?selected:panel)+gap+(sel?mint:ink)+clip(name,w-margin)
                 +muted+clip(cmd.hint,w-margin-width(name));
         }
-        W info=flat(wide(state.footer));
-        if(!state.trusted)info=L"未信任 · /permissions trust   "+info;
-        if(!queue.empty())info=L"排队 "+to_wstring(queue.size())+L"   "+info;
-        if(log.anchor>=0)info=L"↓ "+to_wstring(end-top)+L" 行  End 跟随   "+info;
-        if(bar!=edit)f.rows[bar]=gap+muted+clip(info,w-margin);
+        if(!picker.empty()){
+            W title=picker==L"/model"?L"模型":L"推理";
+            title+=L"  "+to_wstring(choice+1)+L"/"+to_wstring(opts.size())+L"   当前 "+current;
+            f.rows[edit]=panel+gap+mint+clip(title,room);
+            f.rows.back()=gap+muted+clip(L"↑↓ 选择   Enter 应用   Esc 取消",room);
+            f.y=edit;
+            return f;
+        }
+        W flags;
+        if(log.anchor>=0)flags+=L"↓ "+to_wstring(end-top)+L" 行  End 跟随   ";
+        if(!queue.empty())flags+=L"排队 "+to_wstring(queue.size())+L"   ";
+        if(!state.trusted)flags+=L"未信任 · /permissions trust   ";
+        if(width(flags)+width(info)<=room){info=flags+info;flags.clear();}
+        if(bar!=edit)f.rows[bar]=gap+muted+clip(info,room);
+        if(!rest.empty())f.rows[bar+1]=gap+muted+clip(rest,room);
         for(int n=0;n<count;++n){
             auto r=rows[start+n];
             W s=input.substr(r.begin,r.end-r.begin);
@@ -422,7 +537,7 @@ struct View {
         W help=modal?L"Enter 确认   Esc 取消":running?L"Esc 中断   Enter 排队   Ctrl+J 换行":
             !opts.empty()?L"↑↓ 选择   Tab 补全   Esc 关闭   "+to_wstring(choice+1)+L"/"+to_wstring(opts.size()):
             L"Enter 发送   Ctrl+J 换行   ↑↓ 历史   PgUp/PgDn 翻页   Ctrl+D 退出";
-        f.rows.back()=gap+(note.empty()?muted:gold)+clip(note.empty()?help:note,w-margin);
+        f.rows.back()=gap+(note.empty()?muted:gold)+clip(note.empty()?flags+help:note,w-margin);
         return f;
     }
 };
@@ -534,7 +649,10 @@ struct Tui::Impl:screen::View {
                     if(!ReadConsoleInputW(term.in,&record,1,&n)||!n)return;
                     auto& mouse=record.Event.MouseEvent;
                     if(record.EventType==MOUSE_EVENT&&mouse.dwEventFlags==MOUSE_WHEELED){
-                        log.scroll(short(HIWORD(mouse.dwButtonState))>0?-3:3);dirty=true;
+                        bool up=short(HIWORD(mouse.dwButtonState))>0;
+                        if(!picker.empty())key(up?VK_UP:VK_DOWN,0);
+                        else log.scroll(up?-3:3);
+                        dirty=true;
                     }else if(record.EventType==KEY_EVENT){
                         auto e=record.Event.KeyEvent;
                         if(e.bKeyDown||e.wVirtualKeyCode==VK_MENU&&e.uChar.UnicodeChar){
