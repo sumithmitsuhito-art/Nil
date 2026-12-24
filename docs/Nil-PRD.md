@@ -376,7 +376,7 @@ Skill 生命周期统一使用 `skill(action, ...)`，按操作校验参数。�
 
 ## 9. 参考依据
 
-本地参考以本次读取的版本为准，路径相对项目根目录。下表用于追溯设计来源，功能以本文定义为准。
+下表记录最初调研使用的本地参考快照。公开仓库不分发 `references/`，构建与测试也不需要该目录。上游项目分别为 [Pi](https://github.com/earendil-works/pi)、[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)、[Git](https://github.com/git/git) 和 [Git for Windows](https://github.com/git-for-windows/git)。下表用于追溯设计来源，功能以本文定义为准。
 
 | 参考 | 关键位置 | 采用的设计 |
 |---|---|---|
