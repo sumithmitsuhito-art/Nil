@@ -190,7 +190,9 @@ int wordRight(const W& t,int p){
     while(p<int(t.size())&&iswspace(t[p]))++p;
     return p;
 }
+#include "skill_panel.hpp"
 struct View {
+    SkillPanel skillsPanel;
     TuiStatus state;
     Log log;
     Draft draft,saved,stash;
@@ -335,6 +337,7 @@ struct View {
             last=c;
         }
         if(w.empty())return;
+        if(skillsPanel.active){skillsPanel.paste(w);return;}
         draft.insert(w);
         if(!modal&&!searching&&!hidden&&!authPrefix(draft.text)){
             int lines=1+int(std::count(w.begin(),w.end(),L'\n'));
@@ -347,6 +350,10 @@ struct View {
         if(!searching&&(draft.folded||w.find(L'\n')!=W::npos))closeList();
     }
     void key(int k,wchar_t c,bool ctrl=false,bool shift=false){
+        if(skillsPanel.active&&!(ctrl&&k=='V'||shift&&k==VK_INSERT)){
+            skillsPanel.key(k,c,ctrl,shift);
+            return;
+        }
         auto& t=draft.text;auto& p=draft.pos;
         auto options=menu();
         note.clear();
@@ -506,6 +513,7 @@ struct View {
         key(e.wVirtualKeyCode,c,ctrl,shift);
     }
     Frame draw(int w,int h){
+        if(skillsPanel.active)return skillsPanel.draw(w,h);
         Frame f;
         f.rows.resize(h);
         if(w<12||h<4){f.rows[0]=mint+clip(L" Nil · 请放大窗口",w);return f;}
@@ -724,7 +732,7 @@ struct Tui::Impl:screen::View {
                     auto& mouse=record.Event.MouseEvent;
                     if(record.EventType==MOUSE_EVENT&&mouse.dwEventFlags==MOUSE_WHEELED){
                         bool up=short(HIWORD(mouse.dwButtonState))>0;
-                        if(!picker.empty()||selecting())key(up?VK_UP:VK_DOWN,0);
+                        if(skillsPanel.active||!picker.empty()||selecting())key(up?VK_UP:VK_DOWN,0);
                         else log.scroll(up?-3:3);
                         dirty=true;
                     }else if(record.EventType==KEY_EVENT){
@@ -749,7 +757,7 @@ struct Tui::Impl:screen::View {
                 key(VK_ESCAPE,27);
                 marker.clear();dirty=true;
             }
-            if(!waiting)ready.notify_one();
+            if(!waiting||skillsPanel.done)ready.notify_one();
             if(!term.paint(*this,dirty||running&&now/200!=tick))break;
             tick=now/200;dirty=false;
         }
@@ -778,6 +786,17 @@ void Tui::write(const std::string& text,const std::string& role){
     auto w=screen::wide(text);
     std::lock_guard lock(p->mu);
     p->log.add(role,w);p->dirty=true;
+}
+bool Tui::skills(const nlohmann::json& catalog,std::string& command,const std::string& feedback){
+    std::unique_lock lock(p->mu);
+    if(!active()||p->quit)return false;
+    auto& ui=p->skillsPanel;
+    ui.open(catalog,feedback);
+    p->running=false;p->dirty=true;p->waiting=true;
+    p->ready.wait(lock,[&]{return ui.done||p->quit;});
+    command=std::move(ui.request);
+    if(command.empty()||p->quit){ui={};p->dirty=true;return false;}
+    return true;
 }
 bool Tui::read(std::string& line,bool hidden,bool modal){
     std::unique_lock lock(p->mu);

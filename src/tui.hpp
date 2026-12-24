@@ -1,4 +1,5 @@
 #pragma once
+#include <nlohmann/json.hpp>
 #include <functional>
 #include <memory>
 #include <string>
@@ -34,6 +35,7 @@ public:
     using Paths=std::function<std::vector<std::string>(const std::string&)>;
     using Remember=std::function<bool(const std::string&)>;
     void sources(Paths,std::vector<std::string> history,Remember);
+    bool skills(const nlohmann::json& catalog,std::string& command,const std::string& feedback={});
     bool read(std::string& line,bool hidden=false,bool modal=false);
     void update(const TuiStatus&);
     void write(const std::string& text,const std::string& role="system");

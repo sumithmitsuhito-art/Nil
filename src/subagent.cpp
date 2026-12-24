@@ -169,7 +169,8 @@ bool busyPath(Context& c,const fs::path& path){
     auto target=fs::weakly_canonical(path);
     std::lock_guard lock(gate);
     for(auto& a:agents)
-        if(a->status=="running"&&a->ctx.session!=c.session&&overlaps(*a,target)) return true;
+        if((a->status=="running"||(a->role=="skill"&&a->status=="queued"))&&
+            a->ctx.session!=c.session&&overlaps(*a,target)) return true;
     return false;
 }
 string agentMessages(Context& c){
@@ -213,6 +214,7 @@ void stopAgents(){
 
 json agentCall(Context& c,json args,bool user){
     requireSkill(!c.child,"recursive delegation disabled");
+    requireSkill(c.state.value("trusted",true),"untrusted project");
     string op=args.value("action","list");
     auto policy=agentPolicy(c);
     auto root=fs::canonical(c.cwd);
@@ -251,7 +253,7 @@ json agentCall(Context& c,json args,bool user){
         return {{"ok",true},{"session",policy},{"note","测试命令按用户授权执行，输出路径用于调度，Bash 无强制沙箱。"}};
     }
     if(op=="spawn"){
-        requireSkill(!stopping&&policy.value("enabled",true),"delegation disabled");
+        requireSkill(!c.safe&&!stopping&&policy.value("enabled",true),"delegation disabled");
         requireSkill(agents.size()<128,"agent limit reached");
         auto job=std::make_shared<Agent>();
         Agent& a=*job;
@@ -347,7 +349,7 @@ json agentCall(Context& c,json args,bool user){
             auto end=steady_clock::now()+milliseconds(std::clamp(args.value("waitMs",10000),0,60000));
             while(!a.done&&!*c.cancel&&steady_clock::now()<end) changed.wait_for(lock,milliseconds(50));
         }else if(op=="resume"){
-            requireSkill(a.done&&policy.value("enabled",true),"resume blocked");
+            requireSkill(!c.safe&&a.done&&policy.value("enabled",true),"resume blocked");
             requireSkill(a.settings==policy,"policy changed, start a new task");
             requireSkill(fs::canonical(a.ctx.cwd)==a.ctx.cwd,"cwd changed");
             if(a.role=="skill")requireSkill(c.state.at("skillCandidates").at(a.candidate.at("id").get<string>())==a.candidate,"candidate changed");
@@ -361,7 +363,11 @@ json agentCall(Context& c,json args,bool user){
             a.messages+="\n"+args.at("message").get<string>();
         }else requireSkill(op=="status"||(user&&op=="open"),"unknown action");
         json out={{"ok",true},{"agent",report(a)}};
-        if(op=="wait"&&a.done)a.notified=true;
+        if(op=="wait"&&a.done){
+            if(a.ctx.state.contains("meter"))c.state["meter"]["children"][a.ctx.session]=a.ctx.state.at("meter");
+            // A CLI wait is visible to the user but isn't a model tool result.
+            if(!user)a.notified=true;
+        }
         if(op=="open"){
             out["events"]=a.events;
             if(a.done)out["diff"]=a.ctx.state.value("diff",json::array());

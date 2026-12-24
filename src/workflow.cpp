@@ -33,6 +33,10 @@ bool rememberInput(const string& s){
     bool text=false;
     while((i=s.find_first_not_of(" \r\n\t",i))!=string::npos){
         if(s[i]=='!')return false;
+        if(lower.compare(i,7,"/skills")==0){
+            auto op=lower.find_first_not_of(" \t",i+7);
+            if(op!=string::npos&&lower.compare(op,5,"write")==0)return false;
+        }
         text=true;
         i=s.find_first_of("\r\n",i);
     }
@@ -81,6 +85,7 @@ vector<string> projectInputs(const Context& c){
             auto e=json::parse(line,nullptr,false);
             if(!e.is_object()||!e.contains("project")||e["project"]!=c.state.at("project")||e["child"]!=false)continue;
             if(e["archived"].is_boolean())archived=e["archived"]==true;
+            if(e["event"]=="agent_report")continue;
             if(!e["messages"].is_array()||!e["time"].is_number_integer())continue;
             for(auto& m:e["messages"]){
                 if(!m.is_object()||m["role"]!="user"||!m["content"].is_string())continue;

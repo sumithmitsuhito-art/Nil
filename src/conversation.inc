@@ -182,8 +182,10 @@ struct Conversation {
         tree[++id]=e;
         apply(c,e);
     }
-    void user(Context& c,const string& s){
-        save(c,{{"messages",json::array({json{{"role","user"},{"content",s}}})}});
+    void user(Context& c,const string& s,bool generated=false){
+        json e={{"messages",json::array({json{{"role","user"},{"content",s}}})}};
+        if(generated)e["event"]="agent_report";
+        save(c,std::move(e));
     }
     bool pending()const{
         return !messages.empty()&&messages.back().at("role")=="assistant"&&
@@ -353,7 +355,7 @@ void deliver(Context& c){
     history.recover(c);
     auto extra=agentMessages(c);
     if(!extra.empty()){
-        history.user(c,extra);
+        history.user(c,extra,true);
         c.emit(extra+"\n");
     }
 }

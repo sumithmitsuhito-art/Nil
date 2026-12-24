@@ -30,7 +30,8 @@ int main(){
     };
     add("here","last",5);add("here","first\n测试",1);add("here","last",0);
     add("here","sub",4,true);add("else","other",5);add("here",json::array(),4);
-    for(auto s:{" /AuTh x","!!","!echo","a\n/auth","sk-fake","api_key=fake"})add("here",s,7);
+    out<<R"({"project":"here","time":4,"child":false,"event":"agent_report","messages":[{"role":"user","content":"report"}]})"<<"\n";
+    for(auto s:{" /AuTh x","!!","!echo","a\n/auth","sk-fake","api_key=fake"," /skills  write id {}"})add("here",s,7);
     out.close();
     CHECK(projectInputs(c)==std::vector<string>({"first\n测试","last"}));
     c.state["temporary"]=true;

@@ -1,6 +1,6 @@
 # Nil
 
-Windows x64 上使用 DeepSeek 的原生 C++ 命令行 Agent。0.5.0 新增项目路径补全、输入历史搜索、大段粘贴折叠和代码差异着色。先看[实现进度与限制](docs/Nil-Status.md)，产品目标见[需求文档](docs/Nil-PRD.md)。
+Windows x64 上使用 DeepSeek 的原生 C++ 命令行 Agent。0.6.0 新增终端 Skill 管理器、跨会话自动分级与本地版本管理。先看[实现进度与限制](docs/Nil-Status.md)，产品目标见[需求文档](docs/Nil-PRD.md)。
 
 ## 从项目目录启动
 
@@ -138,7 +138,30 @@ ctest --test-dir build -C Release --output-on-failure
 
 ## 自己管理 Skill
 
-在交互界面用 `/skills` 查看列表。以 `daily-review` 为例，下面是一条从创建到试用的路径。
+### 在终端里创建一个可重复使用的提示词
+
+输入 `/skills` 并回车打开管理器。新建和管理本地 Skill 无需 API Key。以下用一个“检查本次改动”的提示词举例。
+
+1. 按 Ctrl+N 或 F2，输入 `daily-review`，回车后选“提示词”模板。还可以选说明、工具或界面模板。
+2. 在用途里写“提交前检查本次修改”。用 Tab 切换说明和提示词字段。提示词可以写“只读检查这次修改，按影响程度列出问题、涉及文件、复现步骤和缺失的测试。”Ctrl+U 清空当前字段。
+3. 按 Ctrl+S 保存，检查确认页后回车。新建的是草稿。通过操作菜单检查内容和差异，确认后应用。带可执行程序的工具应先检查实现，再运行测试。
+4. 选中 `daily-review` 查看当前状态。需要时加载，用 `/skill daily-review` 预览。想让它下次立即可用，在操作菜单中固定为 P0。
+
+管理器支持直接输入关键词筛选，↑ / ↓、翻页键和滚轮移动，Enter 进入操作，Esc 逐级返回。在列表按 Tab 可找到导入和自动管理设置。要找回旧版本，选中 Skill 后进入历史，选版本并确认回滚。内置编辑覆盖用途、说明和提示词，脚本及工具清单用本地编辑器修改。
+
+### 哪些 Skill 会自动加载
+
+| 等级 | 新会话中的表现 |
+|---|---|
+| P0 | 自动加载已通过验收的版本。自动提升时考虑加载开销和说明长度，手动固定优先 |
+| P1 | 只把精简目录交给模型，按需加载 |
+| P2 | 留在本地供查找，不占默认模型上下文 |
+
+最近 10 个相关会话中有 3 个实际使用就可以升为 P0。连续 10 个相关会话未用降至 P1，连续 30 个未用降至 P2。重新使用的 P2 回到 P1。只打开后退出不会增加使用次数，同一会话重复调用只记一次。固定等级与锁定版本是两件事。想保留一项工具但禁止 AI 更新它，可以锁定版本，不必禁用工具。
+
+### 用命令管理
+
+逐行模式和熟悉命令的用户也可以使用以下步骤。
 
 1. 输入 `/skills new daily-review`，在提示的候选目录填写 `SKILL.md`。修改已有版本时用 `/skills edit daily-review`。
 2. 用 `/skills check daily-review` 检查清单，`/skills diff daily-review` 查看差异。有自测的可信工具可用 `/skills test daily-review`。
@@ -154,7 +177,11 @@ ctest --test-dir build -C Release --output-on-failure
 | 更换作用域 | `/skills scope <id> project` 或 `global` |
 | 固定、解锁版本 | `/skills lock <id>`、`/skills unlock <id>` |
 | 手动调用已加载的工具 | `/skills call <工具名> <JSON参数>` |
-| 调整自动创建、改版和保存 | `/skills settings create off`、`/skills settings update off`、`/skills settings persist off`，改用 `on` 恢复 |
+| 从本地来源检查更新 | `/skills update <id>`，核对候选差异和测试结果后再应用 |
+| 解除登记 | `/skills remove <id>`，保留仓库文件 |
+| 调整自动创建、改版、保存和分级 | `/skills settings create off`、`/skills settings update off`、`/skills settings persist off`、`/skills settings grading off`，改用 `on` 恢复 |
+
+关闭自动持久化后，AI 自动应用的版本只在当前会话激活。候选目录与本地验收快照仍可保留，需要长期使用时手动执行 `/skills apply <id>`。
 
 ## 需求与验收
 

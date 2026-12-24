@@ -3,6 +3,8 @@
 #include <sstream>
 
 namespace nil {
+json skillCatalog(Context&);
+void skillSession(Context&);
 inline void requireSkill(bool ok, const string& message) {
     if(!ok) throw std::runtime_error(message);
 }

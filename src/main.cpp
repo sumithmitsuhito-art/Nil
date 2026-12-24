@@ -1,5 +1,6 @@
 #include "nil.hpp"
 #include "tui.hpp"
+#include "skills.hpp"
 #include "workflow.hpp"
 #include "auth.hpp"
 #include <windows.h>
@@ -37,7 +38,10 @@ struct Console {
     bool read(string& line,bool hidden=false){
         if(!interactive){
             if(hidden)throw runtime_error("/auth 需要交互终端");
-            return bool(std::getline(std::cin,line));
+            if(!std::getline(std::cin,line))return false;
+            // PowerShell can prefix piped commands with a UTF-8 BOM.
+            if(line.compare(0,3,"\xef\xbb\xbf")==0)line.erase(0,3);
+            return true;
         }
         std::wstring w; wchar_t buf[1024];DWORD n;
         if(hidden){
@@ -66,13 +70,13 @@ struct Console {
         return !w.empty()||!cancelled;
     }
 };
-static const char* help=R"(Nil 0.5.0   Windows / DeepSeek Messages
+static const char* help=R"(Nil 0.6.0   Windows / DeepSeek Messages
 nil [--cwd DIR] [--safe] [--plain] [--trust] [--no-session | --continue | --resume [ID]] [任务]
 nil [-p | --json] [--trust] [--cwd DIR] 任务
 nil doctor | --version | --help
 --trust 本次信任项目，允许工具与进程按当前用户权限工作。
 --plain 使用逐行交互，输入或输出重定向时自动启用。
---safe 禁用 Skill 自动加载。--no-session 不保存对话，文件操作仍生效。
+--safe 禁用模型工具、委派和 Skill 自动加载。--no-session 不保存对话，文件操作仍生效。
 /auth 默认加密保存  /auth temp 仅本次  /auth status 查看来源  /auth clear 清除
 /model [ID]  /thinking [off|low|high|max]  /usage
 /context  /prompt  /rules  /pwd  /reload  /permissions [trust|revoke]
@@ -82,7 +86,7 @@ nil doctor | --version | --help
 /compact [重点]  /window [tokens]  /retry
 全屏 Ctrl+T 切换思考显示，Ctrl+O 切换工具详情
 @ 补全路径，Ctrl+R 搜索输入历史，Ctrl+P 展开或折叠大段粘贴
-/skills  /agents  /jobs  /terminal  /diff  !命令  /quit
+/skills 管理技能  /skills list  /skill ID  /agents  /jobs  /terminal  /diff  !命令  /quit
 )";
 static void fresh(Context& c){
     using namespace std::chrono;
@@ -109,6 +113,27 @@ static void openSession(Context& c,string id){
     activate(next);c=std::move(next);
 }
 
+static void manageSkills(Context& c,Tui& screen){
+    string command,feedback;
+    screen.busy(false);
+    while(true){
+        auto items=skillCatalog(c);
+        items["session"]=c.session;
+        items["cwd"]=c.cwd.u8string();
+        items["project"]=c.state.at("project");
+        if(!screen.skills(items,command,feedback))return;
+        feedback.clear();
+        // Keep editor contents out of the transcript and input history.
+        auto emit=std::exchange(c.emit,[&](string s){feedback+=s;});
+        try{
+            if(command.rfind("/skills ",0)!=0||!skillCommand(c,command))
+                throw runtime_error("无效 Skill 操作");
+        }catch(const std::exception& e){feedback=e.what();}
+        c.emit=std::move(emit);
+        feedback=redact(feedback,c.key);
+        command.clear();
+    }
+}
 int cli(int argc,wchar_t** argv){
     Context c;
     wchar_t exe[32768];auto n=GetModuleFileNameW(nullptr,exe,32768);
@@ -124,7 +149,7 @@ int cli(int argc,wchar_t** argv){
     for(int i=1;i<argc;++i){
         string a=fs::path(argv[i]).u8string();
         if(a=="--help"||a=="--version"){
-            std::cout<<(a=="--help"?help:"Nil 0.5.0\n")<<(c.root/"data").u8string()<<"\n";return 0;
+            std::cout<<(a=="--help"?help:"Nil 0.6.0\n")<<(c.root/"data").u8string()<<"\n";return 0;
         }else if(a=="--cwd"&&i+1<argc)c.cwd=argv[++i];
         else if(a=="--plain")plain=true;
         else if(a=="--safe")c.safe=true;
@@ -315,6 +340,10 @@ int cli(int argc,wchar_t** argv){
                          cmd=="/window"||cmd=="/export"||cmd=="/show"||cmd=="/usage"||cmd=="/session")
                     conversationCommand(c,cmd,arg);
                 else if(cmd=="/retry")line.clear();
+                else if(cmd=="/skills"&&arg.empty()&&screen){
+                    if(!trusted)throw runtime_error("项目未信任，使用 /permissions trust 后可管理 Skill");
+                    manageSkills(c,*screen);
+                }
                 else if(trusted&&line.front()=='!'){
                     if(c.progress)c.progress("执行 bash");
                     runtimeCommand(c,line);

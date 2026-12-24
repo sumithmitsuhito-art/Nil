@@ -1,4 +1,5 @@
 #include "nil.hpp"
+#include "skills.hpp"
 #include <windows.h>
 #include <winhttp.h>
 #include <set>
@@ -24,7 +25,7 @@ struct HttpHandle {
     HttpHandle(const HttpHandle&)=delete;
 };
 struct Connection {
-    HttpHandle session{WinHttpOpen(L"Nil/0.5.0",WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,nullptr,nullptr,WINHTTP_FLAG_ASYNC)};
+    HttpHandle session{WinHttpOpen(L"Nil/0.6.0",WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,nullptr,nullptr,WINHTTP_FLAG_ASYNC)};
     HttpHandle host{WinHttpConnect(session.h,L"api.deepseek.com",443,0)};
 };
 
@@ -239,7 +240,7 @@ struct Stream {
 
 json catalog(Context& c){
     json tools=json::array();
-    if(!c.state.value("trusted",false)) return tools;
+    if(!c.state.value("trusted",false)||c.safe) return tools;
     auto all=runtimeTools(c);
     if(!c.child) for(auto& t:skillTools(c)) all.push_back(t);
     std::set<string> seen;
@@ -261,7 +262,18 @@ string systemPrompt(Context& c,const json& tools){
              "不得泄露凭据。仅使用当前可用工具。失败先查原因，避免盲目重试。\n工作目录 "+c.cwd.u8string()+"\n";
     for(auto& t:tools){
         string n=t.at("name");
-        if(n=="skill") s+="缺能力时先查已有 Skill。需要新能力可制作候选，验证后再 apply，按新工具表调用。\n";
+        if(n=="skill") s+=
+            "遇到可复用的能力缺口，先用 skill(action=search,query) 搜索，inspect 核对，load 后按下轮工具表使用。"
+            "无适用项且在授权范围内时，主动沉淀可重复的流程。优先提示词，必要时再做工具。"
+            "自己制作时 skill(action=checkout,id) 获取候选 path，只在该目录用 read/edit/write 编写。"
+            "SKILL.md 首行 # id，正文说明用途、约束、例子；可选 skill.json 示例 "
+            R"({"schemaVersion":1,"id":"demo","requires":["bash"],"tools":[{"name":"demo_check","description":"检查","entry":"check.sh","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"tests":[{"input":{},"output":{"ok":true}},{"input":{"unexpected":1},"error":true}]}]})"
+            "。脚本从 stdin 读取 JSON，仅向 stdout 返回 JSON 对象。"
+            "若有 subagent 且用户已授权委派，可直接 spawn(role=skill,skillId,task,acceptance)，由它签出，勿重复 checkout。"
+            "wait 到终态后独立检查候选。无论由谁制作，先 diff 并复核代码、权限和样例，再 validate、test，"
+            "通过且获授权才 apply，区分临时启用和持久化，按实际结果说明。失败保留旧版，修正候选或说明限制。"
+            "只按下一次请求中的工具表调用新能力，验证实际结果后继续原任务。"
+            "禁止将密钥、私有样本或临时任务内容写入技能，禁止绕过禁用、锁定或权限设置。\n";
         if(n=="subagent") s+="仅按用户授权委派，明确范围和验收，独立复核。\n";
         if(n=="bash") s+="命令使用 Git Bash。后台任务按 ID 查询，命令等待返回不等于任务结束。\n";
         if(n=="edit") s+="修改前读原文。定位失败时重读，避免覆盖外部改动。\n";
@@ -294,6 +306,7 @@ static Transport live(Context& c){
 static string loop(Context& c,const string& prompt,Transport transport){
     activate(c);
     history.recover(c);
+    if(!c.child&&!c.safe&&c.state.value("trusted",false))skillSession(c);
     if(!prompt.empty())history.user(c,prompt);
     else if(history.messages.empty()||history.messages.back()["role"]!="user")throw runtime_error("没有待重试请求");
     string last;
@@ -301,7 +314,7 @@ static string loop(Context& c,const string& prompt,Transport transport){
     for(int turn=0;turn<48&&!(*c.cancel);++turn){
         initRuntime(c);
         auto extra=agentMessages(c);
-        if(!extra.empty()) history.user(c,extra);
+        if(!extra.empty()) history.user(c,extra,true);
         auto tools=catalog(c);
         int overhead=history.estimate(tools)+history.estimate(systemPrompt(c,tools))+128;
         history.compact(c,"",transport,overhead,false);

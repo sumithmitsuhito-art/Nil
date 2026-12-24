@@ -6,8 +6,8 @@
 namespace nil {
 namespace {
 using Path=fs::path;
-string readText(const Path& p){
-    requireSkill(fs::file_size(p)<=4194304,"file too large");
+string readText(const Path& p,size_t cap=4194304){
+    requireSkill(fs::file_size(p)<=cap,"file too large "+p.u8string());
     std::ifstream f(p,std::ios::binary);
     requireSkill(bool(f),"cannot read "+p.u8string());
     return {std::istreambuf_iterator<char>(f),{}};
@@ -21,19 +21,27 @@ void save(const Path& p,const string& data){
 void noLink(const Path& p){
     requireSkill(!(GetFileAttributesW(p.c_str())&FILE_ATTRIBUTE_REPARSE_POINT),"link or missing "+p.u8string());
 }
-void scan(const Path& dir,const Path& dest={}){
+json scan(const Path& dir,const Path& dest={},bool importing=false,bool hashes=false){
     noLink(dir);
-    for(auto& e:fs::recursive_directory_iterator(dir)){
+    json files=json::object();
+    for(auto it=fs::recursive_directory_iterator(dir);it!=fs::recursive_directory_iterator();++it){
+        auto& e=*it;
+        if(importing&&it.depth()==0&&!_wcsicmp(e.path().filename().c_str(),L".git")){
+            it.disable_recursion_pending();
+            continue;
+        }
         noLink(e.path());
         requireSkill(_wcsicmp(e.path().filename().c_str(),L".git")!=0,"import without .git");
         if(e.is_directory()) continue;
         requireSkill(e.is_regular_file()&&fs::hard_link_count(e.path())==1,"unexpected link");
+        if(hashes) files[e.path().lexically_relative(dir).generic_u8string()]=agentVersion(e.path());
         if(!dest.empty()){
             auto p=dest/e.path().lexically_relative(dir);
             fs::create_directories(p.parent_path());
             fs::copy_file(e.path(),p);
         }
     }
+    return files;
 }
 Path resource(Path dir,const string& relative){
     auto path=fs::u8path(relative);
@@ -52,15 +60,41 @@ void validName(const string& name){
     static const std::regex valid("[a-z][a-z0-9_-]{0,62}"),device("con|prn|aux|nul|com[0-9]|lpt[0-9]");
     requireSkill(std::regex_match(name,valid)&&!std::regex_match(name,device),"invalid name "+name);
 }
+string clipped(string text,size_t bytes){
+    if(text.size()<=bytes)return text;
+    while(bytes&&(text[bytes]&192)==128)--bytes;
+    return text.substr(0,bytes);
+}
 json manifest(const Path& dir,const string& id){
     auto md=readText(resource(dir,"SKILL.md"));
+    if(!md.compare(0,3,"\xef\xbb\xbf")) md.erase(0,3);
+    string header=md;
+    header.erase(std::remove(header.begin(),header.end(),'\r'),header.end());
     requireSkill(md.rfind("# "+id+"\n",0)==0||md.rfind("# "+id+"\r\n",0)==0||
-        (md.rfind("---",0)==0&&md.find("name: "+id+"\n")!=string::npos),"expected # "+id+" in SKILL.md");
+        (header.rfind("---\n",0)==0&&header.find("\n---")!=string::npos&&header.substr(0,header.find("\n---")+1).find("\nname: "+id+"\n")!=string::npos),
+        "expected # "+id+" in SKILL.md");
     json m={{"schemaVersion",1},{"id",id}};
     if(fs::exists(dir/"skill.json")) m=json::parse(readText(resource(dir,"skill.json")));
     requireSkill(m.at("id")==id&&m.at("schemaVersion")==1,"id/version mismatch");
-    for(string dep:m.value("requires",json::array()))
-        requireSkill(dep=="bash"||dep=="git","unsupported dependency "+dep);
+    for(string key:{"requires","tools","prompts"})
+        requireSkill(!m.contains(key)||m.at(key).is_array(),"expected array "+key);
+    auto dependency=[](const string& dep){
+        requireSkill(dep=="bash"||dep=="git","missing or unsupported dependency "+dep);
+        wchar_t path[32768];
+        auto n=GetModuleFileNameW(nullptr,path,32768);
+        requireSkill(n&&n<32768&&fs::is_regular_file(Path(path).parent_path()/"runtime/git"/
+            (dep=="bash"?"usr/bin/bash.exe":"mingw64/bin/git.exe")),"missing dependency "+dep);
+    };
+    for(string dep:m.value("requires",json::array()))dependency(dep);
+    if(!m.contains("description")){
+        std::istringstream in(header);
+        for(string line;std::getline(in,line);){
+            if(line.empty()||line[0]=='#'||line=="---"||line.rfind("name:",0)==0)continue;
+            m["description"]=clipped(line.rfind("description: ",0)==0?line.substr(13):line,256);
+            break;
+        }
+    }
+    requireSkill(m.value("description",id).size()<=2048,"description too long");
     std::set<string> names={"read","write","edit","bash","websearch","webfetch","web_search","web_fetch","search","fetch","skill","subagent"};
     for(auto& t:m.value("tools",json::array())){
         string name=t.at("name");
@@ -68,7 +102,14 @@ json manifest(const Path& dir,const string& id){
         requireSkill(names.insert(name).second&&!t.at("description").get<string>().empty(),"duplicate or missing description");
         auto& schema=t.at("inputSchema");
         requireSkill(schema.at("type")=="object"&&schema.at("properties").is_object()&&schema.at("additionalProperties")==false,"need strict object inputSchema");
+        requireSkill(schema.value("required",json::array()).is_array(),"invalid required");
+        for(string key:schema.value("required",json::array()))requireSkill(schema.at("properties").contains(key),"unknown required "+key);
+        for(auto& spec:schema.at("properties")){
+            static const std::set<string> types={"string","integer","number","boolean","array","object","null"};
+            requireSkill(types.count(spec.at("type").get<string>())&&spec.value("enum",json::array()).is_array(),"invalid parameter type");
+        }
         auto ext=resource(dir,t.at("entry")).extension();
+        if(ext==".sh") dependency("bash");
         int timeout=t.value("timeoutMs",10000);
         requireSkill((ext==".sh"||ext==".exe")&&timeout>0&&timeout<=300000,"bad entry or timeout");
     }
@@ -83,9 +124,11 @@ json manifest(const Path& dir,const string& id){
             requireSkill(!value.empty()&&value.size()<256&&value.find_first_of("\x1b\r\n")==string::npos,"invalid ui");
         }
     }else m["instructions"]=md;
+    m.erase("revision");
+    m.dump();
     return m;
 }
-json invoke(const Path& dir,const Path& cwd,const json& t,const json& input){
+json invoke(const Path& dir,const Path& cwd,const json& t,const json& input,const std::atomic_bool* cancel){
     auto& schema=t.at("inputSchema");
     requireSkill(input.is_object(),"object required");
     for(string key:schema.value("required",json::array())) requireSkill(input.contains(key),"missing "+key);
@@ -102,24 +145,25 @@ json invoke(const Path& dir,const Path& cwd,const json& t,const json& input){
     std::vector<string> cmd;
     if(p.extension()==".sh") cmd.push_back("bash");
     cmd.push_back(p.generic_u8string());
-    auto r=process(cwd,cmd,input.dump()+"\n",t.value("timeoutMs",10000));
+    auto r=managedProcess(cwd,cmd,input.dump()+"\n",t.value("timeoutMs",10000),cancel);
     requireSkill(!r.code,"tool exit "+std::to_string(r.code)+" "+r.err);
     auto output=json::parse(r.out);
     requireSkill(output.is_object(),"object response required");
     return output;
 }
-int test(const Path& dir,const json& m){
+int test(const Path& dir,const json& m,const std::atomic_bool* cancel){
     int count=0;
     for(auto& t:m.value("tools",json::array())){
         bool good=false,bad=false;
         for(auto& x:t.at("tests")){
             auto& input=x.at("input");
             if(x.value("error",false)){
-                try{bad=invoke(dir,dir,t,input).value("ok",true)==false;}
+                try{bad=invoke(dir,dir,t,input,cancel).value("ok",true)==false;}
                 catch(const std::exception&){bad=true;}
                 requireSkill(bad,"expected failure");
             }else{
-                requireSkill(invoke(dir,dir,t,input)==x.at("output"),"sample mismatch");
+                auto result=invoke(dir,dir,t,input,cancel);
+                requireSkill(result.value("ok",true)&&result==x.at("output"),"sample mismatch");
                 good=true;
             }
             count++;
@@ -139,18 +183,21 @@ struct Registry {
         fs::create_directories(file.parent_path());
         noLink(data);
         noLink(file.parent_path());
-        if(fs::exists(file)) index=json::parse(readText(file));
+        if(fs::exists(file)) index=json::parse(readText(file,67108864));
         else index={{"entries",json::object()},{"ui","nil-default"}};
     }
     ~Registry(){if(handle!=INVALID_HANDLE_VALUE) CloseHandle(handle);}
     void lock(){
+        if(handle!=INVALID_HANDLE_VALUE)return;
         handle=CreateFileW((data/"skills/index.lock").c_str(),GENERIC_WRITE,0,nullptr,OPEN_ALWAYS,0,nullptr);
         requireSkill(handle!=INVALID_HANDLE_VALUE,"registry busy");
-        if(fs::exists(file)) index=json::parse(readText(file));
+        if(fs::exists(file)) index=json::parse(readText(file,67108864));
     }
     void persist(){
         auto tmp=data/"skills/index.tmp";
-        save(tmp,index.dump(2));
+        auto encoded=index.dump();
+        requireSkill(encoded.size()<=67108864,"skill index full");
+        save(tmp,encoded);
         requireSkill(MoveFileExW(tmp.c_str(),file.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)!=0,"index update failed");
     }
     Path version(const string& id,const string& rev){
@@ -162,8 +209,20 @@ struct Registry {
         string scope=row.at("scope");
         return scope=="global"||scope==project;
     }
-    void load(const string& id,json& row){
-        auto m=manifest(version(id,row.at("revision")),id);
+    json checked(const string& id,const json& row){
+        string rev=row.at("revision");
+        auto path=version(id,rev);
+        if(row.contains("checksums")&&row.at("checksums").contains(rev)){
+            auto signature=path.parent_path()/(rev+".json");
+            requireSkill(agentVersion(signature)==row.at("checksums").at(rev)&&
+                scan(path,{},false,true)==json::parse(readText(signature,16777216)),"modified version "+id+" "+rev);
+        }
+        auto m=manifest(path,id);
+        m["revision"]=rev;
+        return m;
+    }
+    void load(const string& id,const json& row){
+        auto m=checked(id,row);
         for(auto& t:m.value("tools",json::array()))
             for(auto& [other,active]:c.state["activeSkills"].items())
                 if(other!=id) for(auto& prev:active.value("tools",json::array()))
@@ -171,17 +230,144 @@ struct Registry {
         c.state["activeSkills"][id]=m;
         if(index.at("ui")==id&&m.contains("ui")) c.state["ui"]=m.at("ui");
     }
-    void used(const string& id){
-        lock();
-        auto& r=index.at("entries").at(id);
-        if(r.value("last","")==c.session) return;
-        r["last"]=c.session;
-        r["uses"]=r.value("uses",0)+1;
-        if(!r.contains("pin")) r["priority"]=r.at("uses")>=3?"P0":"P1";
-        persist();
+    void session(const string& use={});
+    void overlay(){
+        auto& entries=index.at("entries");
+        for(auto& [id,row]:c.state["temporarySkills"].items()){
+            if(entries.contains(id)){
+                auto& saved=entries.at(id);
+                if(!visible(saved)||saved.value("disabled",false)||saved.value("locked",false)||
+                   saved.at("revision")!=row.at("baseRevision"))continue;
+            }else if(row.at("baseRevision")!=""||index["removed"].contains(id))continue;
+            entries[id]=row;
+        }
     }
+    void startup(bool refresh);
+    json catalog(bool user,const string& query={});
     json action(json args,bool user);
 };
+
+constexpr int p0Bytes=32768,p0Millis=100;
+void Registry::startup(bool refresh){
+    auto& active=c.state["activeSkills"];
+    auto& automatic=c.state["automaticSkills"];
+    if(!refresh)automatic=json::object();
+    int bytes=0;
+    auto start=GetTickCount64();
+    for(bool pinned:{true,false})for(auto& [id,row]:index.at("entries").items()){
+        if(!visible(row)||row.contains("pin")!=pinned)continue;
+        if(row.value("disabled",false)||row.at("priority")!="P0"){
+            if(automatic.contains(id)){
+                automatic.erase(id);active.erase(id);
+                if(index.at("ui")==id)c.state.erase("ui");
+            }
+            continue;
+        }
+        auto cost=row.value("bytes",0);
+        bool over=bytes+cost>p0Bytes||GetTickCount64()-start>=p0Millis;
+        bool manual=c.state["manualSkills"].contains(id);
+        if(over&&!pinned&&!row.value("locked",false)&&index.value("grading",true)){
+            if(refresh){row["priority"]="P1";row["reason"]="P0 超出预算";}
+            if(manual)continue;
+            automatic.erase(id); active.erase(id);
+            continue;
+        }
+        bytes+=cost;
+        if(manual)continue;
+        if(over&&c.emit)c.emit(id+" 固定 P0 超出预算 "+std::to_string(row.value("bytes",0))+" bytes\n");
+        if(automatic.contains(id))continue;
+        try{load(id,row);automatic[id]=true;}
+        catch(const std::exception& e){if(c.emit)c.emit(id+" "+e.what()+"\n");}
+    }
+}
+
+// Only a real turn or successful use opens a slot. Restoring an earlier
+// session reuses its original slot, even after a process restart.
+void Registry::session(const string& use){
+    if(c.session.empty()||c.safe||c.child)return;
+    lock();
+    auto& rows=index.at("entries");
+    bool grading=index.value("grading",true),changed=false,opened=false;
+    for(string scope:{string("global"),project}){
+        auto& ledger=index["sessions"][scope];
+        bool fresh=!ledger.contains(c.session);
+        int n=int(ledger.size());
+        auto& slot=ledger[c.session];
+        if(fresh){
+            slot={{"n",n+1}};
+            opened=changed=true;
+        }
+        for(auto& [id,row]:rows.items()){
+            if(row.at("scope")!=scope||row.value("disabled",false))continue;
+            if(fresh){
+                auto& hits=row["hits"];
+                if(hits.is_null())hits=json::array();
+                hits.erase(std::remove_if(hits.begin(),hits.end(),[&](int s){return s<=n-10;}),hits.end());
+                if(!row.contains("since"))row["since"]=n;
+                int idle=n-row.value("lastSlot",row.at("since").get<int>());
+                row["idle"]=idle;
+                row["recent"]=hits.size();
+                if(grading&&!row.contains("pin")&&!row.value("locked",false)){
+                    string p=row.at("priority"),why=row.value("reason","保留 "+row.at("priority").get<string>());
+                    if(idle>=30){p="P2";why="连续 30 个会话未使用";}
+                    else if(idle>=10){p="P1";why="连续 10 个会话未使用";}
+                    else if(hits.size()>=3){p="P0";why="最近 10 个会话使用 ≥3 次";}
+                    else if(p=="P2"&&!hits.empty()){p="P1";why="重新使用";}
+                    row["priority"]=p;row["reason"]=why;
+                }
+            }
+            if(id!=use||slot["used"].contains(id)||row.value("last","")==c.session)continue;
+            slot["used"][id]=true;
+            int ordinal=slot.at("n");
+            row["last"]=c.session;
+            row["uses"]=row.value("uses",0)+1;
+            row["lastSlot"]=std::max(ordinal,row.value("lastSlot",0));
+            if(ordinal>int(ledger.size())-10)row["hits"].push_back(ordinal);
+            row["recent"]=row["hits"].size();
+            row["idle"]=int(ledger.size())-row.at("lastSlot").get<int>();
+            changed=true;
+        }
+    }
+    if(opened)startup(true);
+    if(changed)persist();
+    c.state["gradedSession"]=c.session;
+}
+
+json Registry::catalog(bool user,const string& query){
+    json result={{"ok",true},{"skills",json::object()}};
+    if(user){
+        result["ui"]=index.at("ui");
+        for(string key:{"create","update","persist","grading"})result["settings"][key]=index.value(key,true);
+    }
+    auto& results=result["skills"];
+    auto add=[&](const string& id,json row){
+        if(!visible(row)||(!user&&row.value("disabled",false)))return;
+        if((id+" "+row.value("description","")).find(query)==string::npos)return;
+        for(string key:{"checksums","hits"})row.erase(key);
+        if(!user){row.erase("history");row.erase("source");}
+        for(string key:{"locked","disabled"})row[key]=row.value(key,false);
+        for(string key:{"idle","uses","recent"})row[key]=row.value(key,0);
+        row["description"]=row.value("description",id);
+        row["reason"]=row.at("disabled")==true?"已禁用":row.contains("pin")?"手动固定":
+            row.at("locked")==true?"已锁定":!index.value("grading",true)?"自动分级关闭":row.value("reason","默认 P1");
+        row["loaded"]=c.state["activeSkills"].contains(id);
+        results[id]=std::move(row);
+    };
+    for(auto& [id,row]:index.at("entries").items())if(visible(row))add(id,row);
+    for(auto& [id,row]:c.state["temporarySkills"].items()){
+        if(!results.contains(id)&&user){
+            add(id,row);
+            results[id]["revision"]="";
+            results[id]["history"]=json::array();
+        }
+        if(results.contains(id))results[id]["temporary"]=true;
+    }
+    if(user)for(auto& [id,d]:c.state["skillCandidates"].items()){
+        if(!results.contains(id))add(id,{{"revision",""},{"scope",project},{"priority","P1"},{"history",json::array()},{"reason","草稿"}});
+        if(results.contains(id))results[id]["draft"]=d.at("path");
+    }
+    return result;
+}
 string git(const Path& repo,const Path& draft,std::vector<string> argv){
     std::vector<string> cmd={"git","-c","user.name=Nil","-c","user.email=nil@localhost","-c","core.autocrlf=false",
         "-c","core.hooksPath=NUL","--git-dir="+(repo/".git").generic_u8string(),"--work-tree="+draft.generic_u8string()};
@@ -196,17 +382,7 @@ json Registry::action(json args,bool user){
     string op=args.value("action","list"),id=args.value("id",""),arg=args.value("revision","");
     auto& active=c.state["activeSkills"];
     auto& drafts=c.state["skillCandidates"];
-    if(op=="list"||op=="search"){
-        json results=json::object();
-        for(auto& [key,row]:index.at("entries").items()){
-            if(!visible(row)||(!user&&row.value("disabled",false))) continue;
-            if((key+" "+row.value("description","")).find(args.value("query",""))==string::npos) continue;
-            results[key]=row;
-            results[key].erase("history");
-            results[key]["loaded"]=active.contains(key);
-        }
-        return {{"ok",true},{"skills",results},{"ui",index.at("ui")}};
-    }
+    if(op=="list"||op=="search")return catalog(user,args.value("query",""));
     if(!user){
         static std::set<string> allowed={"inspect","load","unload","create","checkout","validate","test","diff","apply","reload","rollback"};
         requireSkill(allowed.count(op),"user action required");
@@ -214,21 +390,29 @@ json Registry::action(json args,bool user){
     if(op=="settings"){
         lock();
         if(!id.empty()){
-            requireSkill(id=="create"||id=="update"||id=="persist","expected create/update/persist");
+            requireSkill(id=="create"||id=="update"||id=="persist"||id=="grading","expected create/update/persist/grading");
             requireSkill(arg=="on"||arg=="off","expected on/off");
             index[id]=arg=="on";
             persist();
         }
-        return index;
+        return catalog(true).at("settings");
     }
     Path source;
     if(op=="import"){
-        source=fs::canonical(c.cwd/fs::u8path(args.at("path").get<string>()));
+        auto path=args.at("path").get<string>();
+        if(path.size()>=2&&path.front()=='"'&&path.back()=='"')path=path.substr(1,path.size()-2);
+        source=fs::canonical(c.cwd/fs::u8path(path));
         id=source.filename().u8string();
         if(fs::exists(source/"skill.json")) id=json::parse(readText(resource(source,"skill.json"))).at("id");
     }
     validName(id);
     lock();
+    if(id=="nil-default"&&op=="ui"&&arg=="select"){
+        index["ui"]=id;
+        persist();
+        c.state["ui"]={{"prompt","nil> "},{"greeting","Nil  /help"}};
+        return {{"ok",true}};
+    }
     auto& entries=index.at("entries");
     if(entries.contains(id)) requireSkill(visible(entries.at(id)),"id in another scope");
     auto row=entries.value(id,json{{"scope",project},{"priority","P1"},{"revision",""},{"history",json::array()}});
@@ -237,8 +421,15 @@ json Registry::action(json args,bool user){
     auto repo=data/"skills"/id;
     auto draft=data/"drafts"/id;
     json out={{"ok",true},{"id",id}};
-    if(op=="create"||op=="checkout"||op=="import"){
+    if(op=="update"){
+        requireSkill(row.contains("source"),"no local source");
+        source=fs::canonical(fs::u8path(row.at("source").get<string>()));
+    }
+    if(op=="create"||op=="checkout"||op=="import"||op=="update"){
         requireSkill(op!="create"||rev.empty(),"id exists");
+        if(index["removed"].contains(id)&&rev.empty())
+            requireSkill(user&&!source.empty()&&visible(index.at("removed").at(id)),"removed id: user must import");
+        requireSkill(id!="nil-default"||!rev.empty(),"reserved default UI");
         requireSkill(user||!rev.empty()||index.value("create",true),"automatic creation disabled");
         requireSkill(!drafts.contains(id),"pending draft, inspect first");
         fs::create_directories(repo);
@@ -247,7 +438,13 @@ json Registry::action(json args,bool user){
             auto init=process(repo,{"git","init","-q","."});
             requireSkill(!init.code,init.err);
         }
-        draft/=std::to_string(GetCurrentProcessId())+"-"+std::to_string(GetTickCount64());
+        noLink(repo/".git");
+        static std::atomic<unsigned> seq{0};
+        fs::create_directories(data/"drafts");
+        noLink(data/"drafts");
+        fs::create_directories(draft);
+        noLink(draft);
+        draft/=std::to_string(GetCurrentProcessId())+"-"+std::to_string(GetTickCount64())+"-"+std::to_string(++seq);
         if(!source.empty()){
             for(Path p=data;!p.empty();p=p.parent_path()){
                 requireSkill(!fs::equivalent(p,source),"cannot import parent of Nil data");
@@ -255,13 +452,41 @@ json Registry::action(json args,bool user){
             }
         }
         requireSkill(fs::create_directories(draft),"draft exists");
-        if(!source.empty()) scan(source,draft);
-        else if(!rev.empty()) scan(version(id,rev),draft);
+        if(!source.empty()){
+            scan(source,draft,true);
+            out["source"]=source.u8string();
+            if(rev.empty()&&index["removed"].contains(id)){
+                auto saved=index.at("removed").at(id);
+                rev=saved.at("revision");
+                entries[id]=std::move(saved);
+                index.at("removed").erase(id);
+                persist();
+            }
+        }
+        else if(!rev.empty()){
+            auto& history=row.at("history");
+            if(!arg.empty())requireSkill(std::find(history.begin(),history.end(),arg)!=history.end(),"unknown revision");
+            if(arg.empty()||arg==rev)checked(id,row);
+            scan(version(id,arg.empty()?rev:arg),draft);
+        }
         else{
             save(draft/"SKILL.md","# "+id+"\n\n"+args.value("description","Describe usage here.")+"\n");
             if(arg=="ui") save(draft/"skill.json",json{{"id",id},{"schemaVersion",1},
                 {"ui",{{"prompt",id+"> "},{"greeting",id}}}}.dump(2));
+            if(arg=="prompt"){
+                save(draft/"prompt.md","Review {{args}}\n");
+                save(draft/"skill.json",json{{"id",id},{"schemaVersion",1},
+                    {"prompts",json::array({{{"name","run"},{"file","prompt.md"}}})}}.dump(2));
+            }
+            if(arg=="tool"){
+                save(draft/"tool.sh","echo '{\"ok\":true}'\n");
+                json tool={{"name",id},{"description","Sample tool"},{"entry","tool.sh"},
+                    {"inputSchema",{{"type","object"},{"properties",json::object()},{"additionalProperties",false}}},
+                    {"tests",json::array({{{"input",json::object()},{"output",{{"ok",true}}}},{{"input",{{"bad",1}}},{"error",true}}})}};
+                save(draft/"skill.json",json{{"id",id},{"schemaVersion",1},{"tools",json::array({tool})}}.dump(2));
+            }
         }
+        out["candidateId"]=draft.filename().u8string();
         out["baseRevision"]=rev;
         out["path"]=draft.u8string();
         drafts[id]=out;
@@ -269,20 +494,56 @@ json Registry::action(json args,bool user){
         return out;
     }
     if(op=="inspect"||op=="history"){
+        row.erase("checksums");
         out["entry"]=row;
         if(drafts.contains(id)) out["draft"]=drafts.at(id);
         if(!rev.empty()&&op=="inspect") out["manifest"]=manifest(version(id,rev),id);
         return out;
     }
-    if(op=="discard"){
+    auto forget=[&]{
+        auto path=drafts.at(id).at("path");
+        auto& paths=c.state.at("drafts");
+        paths.erase(std::remove(paths.begin(),paths.end(),path),paths.end());
         drafts.erase(id);
+    };
+    if(op=="discard"){
+        requireSkill(!busyPath(c,fs::u8path(drafts.at(id).at("path").get<string>())),"agent writing draft");
+        if(c.state.at("temporarySkills").erase(id))active.erase(id);
+        forget();
         return out;
     }
-    if(op=="validate"||op=="test"||op=="diff"||op=="apply"){
-        auto& info=drafts.at(id);
-        draft=fs::u8path(info.at("path").get<string>());
+    if(op=="draft"||op=="write"){
+        draft=fs::u8path(drafts.at(id).at("path").get<string>());
         requireSkill(!busyPath(c,draft),"agent writing draft");
         scan(draft);
+        auto md=resource(draft,"SKILL.md");
+        auto config=draft/"skill.json";
+        auto m=fs::exists(config)?json::parse(readText(config)):json{{"id",id},{"schemaVersion",1}};
+        auto text=readText(md);
+        auto prompt=draft/"prompt.md";
+        if(op=="write"){
+            auto input=json::parse(arg);
+            if(input.contains("description"))m["description"]=input.at("description").get<string>();
+            if(input.contains("instructions")){
+                requireSkill(!text.compare(0,2,"# "),"edit front matter directly in draft");
+                save(md,"# "+id+"\n"+input.at("instructions").get<string>());
+            }
+            if(input.contains("prompt"))save(resource(draft,"prompt.md"),input.at("prompt").get<string>());
+            save(config,m.dump(2));
+        }else{
+            out["description"]=m.value("description",id);
+            out["instructions"]=text.substr(text.find('\n')+1);
+            if(fs::exists(prompt))out["prompt"]=readText(prompt);
+        }
+        return out;
+    }
+    bool temporary=false;
+    if(op=="validate"||op=="test"||op=="diff"||op=="apply"){
+        auto& info=drafts.at(id);
+        if(!arg.empty())requireSkill(info.at("candidateId")==arg,"wrong candidate");
+        draft=fs::u8path(info.at("path").get<string>());
+        requireSkill(!busyPath(c,draft),"agent writing draft");
+        auto before=scan(draft,{},false,true);
         auto m=manifest(draft,id);
         out["manifest"]=m;
         if(op=="validate") return out;
@@ -294,41 +555,80 @@ json Registry::action(json args,bool user){
             return out;
         }
         requireSkill(!c.safe,"safe mode");
+        requireSkill(!row.value("disabled",false),"disabled");
         if(op=="test"){
-            out["passed"]=test(draft,m);
+            out["passed"]=test(draft,m,c.cancel.get());
             return out;
         }
         requireSkill(info.at("baseRevision")==rev,"stale draft");
-        requireSkill(user||(!row.value("locked",false)&&index.value("persist",true)&&(rev.empty()||index.value("update",true))),"draft only");
+        requireSkill(!index["removed"].contains(id),"removed id: user must import");
+        requireSkill(user||(!row.value("locked",false)&&(rev.empty()?index.value("create",true):index.value("update",true))),"draft only");
+        temporary=!user&&!index.value("persist",true);
+        if(index.at("ui")==id)requireSkill(m.contains("ui"),"active UI required");
+        for(auto& t:m.value("tools",json::array()))for(auto& [other,loaded]:active.items())
+            if(other!=id)for(auto& prev:loaded.value("tools",json::array()))
+                requireSkill(prev.at("name")!=t.at("name"),"name in use");
         git(repo,draft,{"add","-Af","."});
         string tree=git(repo,draft,{"write-tree"});
-        out["passed"]=test(draft,m);
-        scan(draft);
+        out["passed"]=test(draft,m,c.cancel.get());
+        requireSkill(!*c.cancel&&before==scan(draft,{},false,true)&&manifest(draft,id)==m,"draft changed during test");
         git(repo,draft,{"add","-Af","."});
         requireSkill(tree==git(repo,draft,{"write-tree"}),"draft changed during test");
         std::vector<string> commit={"commit-tree",tree,"-m",id+(user?" user":" agent")+" validated samples="+out.at("passed").dump()};
         if(!rev.empty()) commit.insert(commit.end(),{"-p",rev});
         rev=git(repo,draft,commit);
-        git(repo,draft,{"update-ref","refs/heads/version-"+rev,rev});
+        if(!temporary)git(repo,draft,{"update-ref","refs/heads/version-"+rev,rev});
         auto dest=version(id,rev);
+        fs::create_directories(data/"versions");
+        noLink(data/"versions");
+        fs::create_directories(dest.parent_path());
+        noLink(dest.parent_path());
         if(!fs::exists(dest)) scan(draft,dest);
+        requireSkill(before==scan(dest,{},false,true),"snapshot mismatch");
+        auto signature=data/"versions"/id/(rev+".json");
+        if(!fs::exists(signature))save(signature,before.dump());
+        noLink(signature);
+        requireSkill(json::parse(readText(signature,16777216))==before,"snapshot checksum mismatch");
+        row["checksums"][rev]=agentVersion(signature);
+        if(info.contains("source"))row["source"]=info.at("source");
         row["revision"]=rev;
-        row["history"].push_back(rev);
+        if(row.at("history").empty()||row.at("history").back()!=rev)row["history"].push_back(rev);
         row["description"]=m.value("description",id);
+        row["bytes"]=m.value("instructions","").size()+m.value("tools",json::array()).dump().size();
+        if(!row.contains("since"))row["since"]=index["sessions"][row.at("scope").get<string>()].size();
     }else{
         requireSkill(!rev.empty(),"unknown skill");
         if(op=="rollback"){
-            requireSkill(user||(!row.value("locked",false)&&index.value("update",true)),"locked");
+            requireSkill(user||(!row.value("locked",false)&&index.value("update",true)&&index.value("persist",true)),"locked");
             auto& history=row.at("history");
             requireSkill(std::find(history.begin(),history.end(),arg)!=history.end(),"unknown revision");
             row["revision"]=arg;
+            auto m=checked(id,row);
+            if(index.at("ui")==id)requireSkill(m.contains("ui"),"active UI required");
+            row["description"]=m.value("description",id);
+            row["bytes"]=m.value("instructions","").size()+m.value("tools",json::array()).dump().size();
+        }else if(op=="remove"){
+            requireSkill(!drafts.contains(id),"discard draft first");
+            requireSkill(index.at("ui")!=id,"select fallback UI first");
+            index["removed"][id]=row;
+            entries.erase(id);
+            persist();
+            active.erase(id);
+            c.state["temporarySkills"].erase(id);
+            return out;
         }else if(op=="pin"){
             requireSkill(arg=="P0"||arg=="P1"||arg=="P2","expected P0/P1/P2");
             row["pin"]=row["priority"]=arg;
         }else if(op=="auto") row.erase("pin");
         else if(op=="scope"){
             requireSkill(arg=="project"||arg=="global","bad scope");
-            row["scope"]=arg=="project"?project:"global";
+            string scope=arg=="project"?project:"global";
+            if(scope!=row.at("scope")){
+                for(string key:{"hits","last","lastSlot","uses","recent","idle","reason"})row.erase(key);
+                row["scope"]=scope;
+                row["since"]=index["sessions"][scope].size();
+                if(!row.contains("pin"))row["priority"]="P1";
+            }
         }else if(op=="enable"||op=="disable") row["disabled"]=op=="disable";
         else if(op=="lock"||op=="unlock") row["locked"]=op=="lock";
         else if(op=="ui"){
@@ -346,16 +646,30 @@ json Registry::action(json args,bool user){
             if(index.at("ui")==id) c.state.erase("ui");
         }else if(op=="load"||op=="reload"||op=="apply"||op=="rollback"||op=="ui"){
             requireSkill(!row.value("disabled",false),"disabled");
-            if(!c.safe) load(id,row);
+            if(!c.safe){
+                auto start=GetTickCount64();
+                load(id,row);
+                row["loadMs"]=GetTickCount64()-start;
+            }
         }
         entries[id]=row;
-        if(op!="load"&&op!="reload"&&op!="unload") persist();
+        if(temporary){
+            row["baseRevision"]=drafts.at(id).at("baseRevision");
+            c.state["temporarySkills"][id]=row;
+            out["temporary"]=true;
+        }else if(op!="load"&&op!="reload"&&op!="unload") persist();
     }catch(...){
         active=old;
         c.state["ui"]=ui;
         throw;
     }
-    if(op=="apply") drafts.erase(id);
+    if(op=="apply"&&!temporary)forget();
+    if(op=="apply"||op=="rollback"||op=="load"||op=="reload"||op=="unload"||op=="disable"||op=="ui"){
+        c.state["automaticSkills"].erase(id);
+        c.state["manualSkills"][id]=true;
+        if(!temporary)c.state["temporarySkills"].erase(id);
+    }
+    row.erase("checksums");
     out["entry"]=row;
     out["loaded"]=active.contains(id);
     return out;
@@ -364,19 +678,22 @@ json Registry::action(json args,bool user){
 
 void initSkills(Context& c){
     if(c.child) return;
-    Registry registry(c);
+    c.state.erase("gradedSession");
+    c.state["manualSkills"]=json::object();
+    c.state["temporarySkills"]=json::object();
     c.state["activeSkills"]=json::object();
     c.state["skillCandidates"]=json::object();
     c.state["drafts"]=json::array();
     c.state.erase("ui");
     if(c.safe) return;
+    Registry registry(c);
     if(registry.index.at("ui")=="nil-default")
         c.state["ui"]={{"prompt","nil> "},{"greeting","Nil  /help"}};
-    for(auto& [id,row]:registry.index.at("entries").items()){
-        if(!registry.visible(row)||row.value("disabled",false)||row.at("priority")!="P0") continue;
-        try{registry.load(id,row);}
-        catch(const std::exception& e){c.emit(id+" "+e.what()+"\n");}
-    }
+    registry.startup(false);
+}
+json skillCatalog(Context& c){return Registry(c).catalog(true);}
+void skillSession(Context& c){
+    if(!c.child&&!c.safe&&c.state.value("gradedSession","")!=c.session)Registry(c).session();
 }
 
 json skillTools(Context& c){
@@ -401,24 +718,31 @@ json skillTools(Context& c){
             "action role task acceptance cwd writePaths contextRefs skillId testId model effort timeoutMs tokenBudget agentId waitMs message");
     }
     if(c.safe) return tools;
-    add("skill","search/list, inspect/load/unload, create/checkout draft, validate/test/diff/apply, rollback by revision. Use id. Inspect and test before apply. Tools update next request.",
+    add("skill","search/list, inspect/load/unload, create/checkout draft (id), validate/test/diff/apply (id, optional revision=candidateId), rollback by revision. Edit returned path using read then edit/write. Inspect and test before apply. Tools update next request.",
         "action query id revision description");
-    for(auto& m:c.state["activeSkills"]) for(auto& t:m.value("tools",json::array()))
+    Registry registry(c);
+    registry.overlay();
+    for(auto& [id,m]:c.state["activeSkills"].items()){
+        auto& rows=registry.index.at("entries");
+        if(!rows.contains(id)||!registry.visible(rows.at(id))||rows.at(id).value("disabled",false)||rows.at(id).at("revision")!=m.at("revision"))continue;
+        for(auto& t:m.value("tools",json::array()))
         tools.push_back({{"name",t.at("name")},{"description",t.at("description")},{"input_schema",t.at("inputSchema")}});
+    }
     return tools;
 }
 string skillPrompt(Context& c){
     if(c.safe||c.child) return {};
     Registry registry(c);
-    string prompt;
+    string prompt,directory;
     auto& active=c.state["activeSkills"];
+    registry.overlay();
     for(auto& [id,row]:registry.index.at("entries").items()){
         if(!registry.visible(row)||row.value("disabled",false)) continue;
         if(active.contains(id)){
-            if(active.at(id).contains("instructions")) prompt+="\n"+active.at(id).value("instructions","");
-        }else if(row.at("priority")=="P1") prompt+="\nSkill "+id+" "+row.value("description","");
+            if(active.at(id).at("revision")==row.at("revision")&&active.at(id).contains("instructions")) prompt+="\n"+active.at(id).value("instructions","");
+        }else if(row.at("priority")=="P1"&&directory.size()<4096)directory+=clipped("\nSkill "+id+" "+clipped(row.value("description",""),256),4096-directory.size());
     }
-    return prompt;
+    return prompt+directory;
 }
 json skillCall(Context& c,const string& name,const json& args){
     requireSkill(!c.child,"child denied");
@@ -426,14 +750,17 @@ json skillCall(Context& c,const string& name,const json& args){
     requireSkill(!c.safe,"safe mode");
     Registry registry(c);
     if(name=="skill") return registry.action(args,false);
+    registry.overlay();
     for(auto& [id,m]:c.state["activeSkills"].items()){
         for(auto& t:m.value("tools",json::array())){
             if(t.at("name")!=name) continue;
             auto& row=registry.index.at("entries").at(id);
             auto dir=registry.version(id,row.at("revision"));
-            requireSkill(registry.visible(row)&&!row.value("disabled",false)&&manifest(dir,id)==m,"reload required");
-            auto result=invoke(dir,c.cwd,t,args);
-            if(result.value("ok",true)) registry.used(id);
+            requireSkill(registry.visible(row)&&!row.value("disabled",false)&&registry.checked(id,row)==m,"reload required");
+            auto result=invoke(dir,c.cwd,t,args,c.cancel.get());
+            if(result.value("ok",true)&&!c.state["temporarySkills"].contains(id)){
+                try{registry.session(id);}catch(const std::exception& e){if(c.emit)c.emit(string("Skill statistics: ")+e.what()+"\n");}
+            }
             return result;
         }
     }
@@ -451,7 +778,14 @@ bool skillCommand(Context& c,const string& line){
         auto op=nextWord(in);
         if(cmd=="/skill"){
             requireSkill(!c.safe,"safe mode");
-            Registry(c).action({{"action","load"},{"id",op}},true);
+            bool temporary=c.state.at("temporarySkills").contains(op);
+            if(temporary){
+                registry.overlay();
+                auto& row=registry.index.at("entries").at(op);
+                requireSkill(registry.visible(row)&&!row.value("disabled",false)&&
+                    row.at("revision")==c.state.at("temporarySkills").at(op).at("revision"),"temporary skill invalid");
+                registry.load(op,row);
+            }else Registry(c).action({{"action","load"},{"id",op}},true);
             auto name=nextWord(in);
             auto& m=c.state.at("activeSkills").at(op);
             string text=m.value("instructions","");
@@ -465,7 +799,7 @@ bool skillCommand(Context& c,const string& line){
                 if(pos!=string::npos) text.replace(pos,8,tail(in));
             }
             c.emit(text+"\n");
-            registry.used(op);
+            if(!temporary)registry.session(op);
             return true;
         }
         if(op=="call"){

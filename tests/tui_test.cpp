@@ -19,6 +19,56 @@ W transcript(const Frame& f){
     return all;
 }
 int main(){
+    {
+        View v;
+        auto& panel=v.skillsPanel;
+        using J=nlohmann::json;
+        J catalog={{"skills",J::object()}};
+        v.draft.set(L"原始草稿");
+        auto enter=[&]{v.key(VK_RETURN,13);};
+        auto esc=[&]{v.key(VK_ESCAPE,27);};
+        auto down=[&](int n){while(n--)v.key(VK_DOWN,0);};
+        auto layout=[&]{
+            for(int w:{10,12,17,20,34,66,99})for(int h:{4,6,7,9,10,18,30}){
+                auto f=v.draw(w,h);
+                if(f.x>=w||f.y>=h||f.rows.size()!=h)throw std::runtime_error("panel cursor");
+                for(auto& row:f.rows)if(width(plain(row))>w)throw std::runtime_error("panel overflow");
+            }
+        };
+        panel.open(catalog,{});layout();
+        v.key('N',14,true);v.paste(L"review-notes");layout();enter();layout();enter();
+        if(!panel.done||panel.request!="/skills new review-notes prompt")return 60;
+        auto& row=catalog["skills"]["review-notes"];
+        row={{"revision",""},{"scope","D:/项目 中文"},{"draft","D:/候选 目录"}};
+        panel.open(catalog,R"({"ok":true,"id":"review-notes"})");layout();enter();
+        if(panel.request!="/skills draft review-notes")return 61;
+        panel.open(catalog,R"({"ok":true,"description":"旧","instructions":"","prompt":""})");
+        v.key('U',21,true);v.paste(L"代码审查😀");
+        v.key(VK_TAB,9);v.paste(L"逐行检查\n中文");
+        v.key(VK_TAB,9);v.paste(L"请检查 {{args}}");layout();
+        v.key('S',19,true);layout();enter();
+        if(panel.done||panel.page!=SkillPanel::Editor)return 62;
+        auto save=[&]{v.key('S',19,true);v.key(VK_RIGHT,0);enter();};
+        save();
+        if(panel.request.find("请检查 {{args}}")==string::npos)return 63;
+        panel.open(catalog,"cannot write");layout();esc();save();
+        panel.open(catalog,R"({"ok":true})");down(4);enter();
+        if(panel.done)return 64;
+        v.key(VK_RIGHT,0);enter();
+        if(panel.request!="/skills apply review-notes")return 65;
+        row.erase("draft");row["description"]=utf(W(2000,L'检')+L"末尾");
+        row["revision"]="abcd";row["priority"]="P1";row["history"]={"1234","abcd"};
+        row["recent"]=2;
+        panel.open(catalog,R"({"ok":true})");enter();layout();
+        v.draw(30,10);down(99);
+        if(transcript(v.draw(30,10)).find(L"目录")==W::npos&&panel.scroll==0)return 66;
+        esc();esc();v.paste(L"最近使用");layout();enter();
+        for(auto& a:panel.actions)if(a.op==":versions"){enter();break;}else down(1);
+        layout();down(1);enter();v.key(VK_RIGHT,0);enter();
+        if(panel.request!="/skills rollback review-notes 1234")return 67;
+        panel.open(catalog,R"({"ok":true})");esc();v.key(VK_TAB,9);layout();esc();esc();
+        if(!panel.done||!panel.request.empty()||v.draft.text!=L"原始草稿"||!v.queue.empty())return 68;
+    }
     View burst;
     burst.waiting=true;
     for(auto c:W(L"一\r二\r三\r四\r五\r六\r七\r八\r")){
