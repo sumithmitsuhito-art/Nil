@@ -1,5 +1,6 @@
 #include "nil.hpp"
 #include <windows.h>
+#include <winioctl.h>
 #include <bcrypt.h>
 #include <fstream>
 #include <map>
@@ -171,13 +172,54 @@ struct Child {
         }
     }
 };
+// WinINet creates a legacy alias under the private USERPROFILE. Inspect its
+// substitute name before following anything, even a link that resolves back in.
+bool cacheAlias(const Path& path,DWORD attrs){
+    constexpr DWORD required=FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_HIDDEN|FILE_ATTRIBUTE_SYSTEM;
+    if((attrs&required)!=required||
+       !same(path,home()/LR"(data\shell\AppData\Local\Microsoft\Windows\INetCache\Content.IE5)"))return false;
+    Handle link(CreateFileW(path.c_str(),0,FILE_SHARE_READ,nullptr,OPEN_EXISTING,
+                            FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
+    // REPARSE_DATA_BUFFER mount point layout (the SDK only exposes it in the WDK).
+    struct MountPoint {
+        DWORD tag;
+        WORD size,reserved,offset,length,printOffset,printLength;
+        wchar_t names[MAXIMUM_REPARSE_DATA_BUFFER_SIZE/sizeof(wchar_t)];
+    } point{};
+    DWORD bytes=0;
+    if(!DeviceIoControl(link,FSCTL_GET_REPARSE_POINT,nullptr,0,&point,MAXIMUM_REPARSE_DATA_BUFFER_SIZE,&bytes,nullptr)||
+       point.tag!=IO_REPARSE_TAG_MOUNT_POINT||point.offset%2||point.length%2||
+       offsetof(MountPoint,names)+point.offset+point.length>bytes)return false;
+    auto target=path.parent_path()/"IE";
+    wstring dest(point.names+point.offset/2,point.length/2);
+    if(!dest.empty()&&dest.back()==L'\\')dest.pop_back();
+    if(dest.find(L'\0')!=wstring::npos||!same(dest,L"\\??\\"+target.wstring()))return false;
+    auto a=GetFileAttributesW(target.c_str());
+    if(!(a&FILE_ATTRIBUTE_DIRECTORY)||(a&FILE_ATTRIBUTE_REPARSE_POINT))return false;
+    std::error_code ec;
+    auto final=fs::canonical(path,ec);
+    return !ec&&same(final,target);
+}
 }
 void initData(){
+    auto root=home()/"data";
+    // Check each parent before resolving or creating anything below it.
+    auto ensureDirectory=[](const Path& path){
+        if(CreateDirectoryW(path.c_str(),nullptr))return;
+        auto a=GetFileAttributesW(path.c_str());
+        require(a!=INVALID_FILE_ATTRIBUTES&&(a&FILE_ATTRIBUTE_DIRECTORY),"无法创建数据目录 "+path.u8string());
+        require(!(a&FILE_ATTRIBUTE_REPARSE_POINT),"数据目录禁止链接 "+path.u8string());
+    };
+    ensureDirectory(root);
     for(auto dir:{"config","credentials","projects","sessions","skills","versions","jobs","shell","logs","cache","tmp"})
-        fs::create_directories(data(dir));
-    for(auto& entry:fs::recursive_directory_iterator(data(""))){
-        auto a=GetFileAttributesW(entry.path().c_str());
-        if(a&FILE_ATTRIBUTE_REPARSE_POINT)throw std::runtime_error("数据目录禁止链接 "+entry.path().u8string());
+        ensureDirectory(root/dir);
+    for(fs::recursive_directory_iterator it(root),end;it!=end;++it){
+        auto& path=it->path();
+        auto a=GetFileAttributesW(path.c_str());
+        if(!(a&FILE_ATTRIBUTE_REPARSE_POINT))continue;
+        it.disable_recursion_pending();
+        if(a==INVALID_FILE_ATTRIBUTES||!cacheAlias(path,a))
+            throw std::runtime_error("数据目录禁止链接 "+path.u8string());
     }
     publish(data("tmp/write-check"),"ok");
 }

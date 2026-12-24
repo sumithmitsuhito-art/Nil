@@ -1,6 +1,6 @@
 # Nil
 
-Windows x64 上使用 DeepSeek 的原生 C++ 命令行 Agent。0.4.2 支持本地加密保存 API Key、菜单选模型和思考强度，默认展示模型返回的思考、工具参数和结果，并统计速度、缓存命中率和预估费用。先看[实现进度与限制](docs/Nil-Status.md)，产品目标见[需求文档](docs/Nil-PRD.md)。
+Windows x64 上使用 DeepSeek 的原生 C++ 命令行 Agent。0.4.3 修复了 Windows 缓存目录联接触发的启动误报。支持本地加密保存 API Key、菜单选模型和思考强度，默认展示模型返回的思考、工具参数和结果，并统计速度、缓存命中率和预估费用。先看[实现进度与限制](docs/Nil-Status.md)，产品目标见[需求文档](docs/Nil-PRD.md)。
 
 ## 从项目目录启动
 
