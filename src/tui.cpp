@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <algorithm>
 #include <condition_variable>
+#include <cwctype>
 #include <deque>
 #include <mutex>
 #include <thread>
@@ -125,8 +126,17 @@ int locate(const vector<Row>& rows,int pos){
 struct Draft {
     W text;
     int pos=0;
-    void set(W s){text=std::move(s);pos=int(text.size());}
-    void insert(const W& s){text.insert(pos,s);pos+=int(s.size());}
+    int foldBegin=0,foldEnd=0,lines=0;
+    bool folded=false;
+    void set(W s){*this={};text=std::move(s);pos=int(text.size());}
+    void replace(int begin,int end,const W& s={}){
+        int delta=int(s.size())-(end-begin);
+        if(lines&&end<=foldBegin){foldBegin+=delta;foldEnd+=delta;}
+        else if(lines&&begin<foldEnd){lines=0;folded=false;}
+        text.replace(begin,end-begin,s);
+        pos=begin+int(s.size());
+    }
+    void insert(const W& s){replace(pos,pos,s);}
     bool vertical(int cols,int delta){
         auto rows=wrap(text,cols,true);
         int i=locate(rows,pos);
@@ -160,117 +170,26 @@ constexpr Command commands[]={
     {L"/quit",L"退出 Nil"}
 };
 
-struct Line {
-    string role;
-    W text;
-    bool first=false,code=false;
-    size_t row=0;
-};
-struct Log {
-    std::deque<Line> lines;
-    vector<W> cache;
-    int cols=0,anchor=-1,page=1;
-    size_t cached=0,units=0,turn=0;
-    bool thinking=true,details=true;
-    void toggle(bool& visible){
-        visible=!visible;
-        cols=0;
-    }
-    void add(const string& role,const W& text){
-        if(text.empty())return;
-        if(lines.empty()||lines.back().role!=role||role=="user"||role=="tool_start"){
-            if(!lines.empty()&&lines.back().text.empty())lines.pop_back();
-            if(role=="user")turn=lines.size();
-            lines.push_back({role,L"",true});
-        }
-        for(auto c:text){
-            auto& l=lines.back();
-            if(c==13)continue;
-            if(c==10){
-                bool fence=l.text.rfind(L"```",0)==0;
-                lines.push_back({role,L"",false,l.code!=fence});
-            }else if(c==9){l.text+=L"    ";units+=4;}
-            else{l.text+=c;++units;}
-        }
-        // Only trim prior turns. A single streamed response can exceed the history budget.
-        if(turn&&(lines.size()>16000||units>2000000)){
-            while(turn&&(lines.size()>12000||units>1500000)){
-                units-=lines.front().text.size();lines.pop_front();
-                --turn;
-            }
-            lines.front().first=true;
-            cached=0;cache.clear();
-            if(anchor>=0)anchor=0;
-        }
-    }
-    // Cache complete logical lines. Only the unfinished tail changes while streaming.
-    void layout(int w){
-        size_t pinned=lines.size();
-        if(w!=cols){
-            // Preserve the logical line under the viewport when folding or resizing.
-            if(anchor>=0&&cached){
-                pinned=0;
-                while(pinned<cached&&lines[pinned+1].row<=size_t(anchor))++pinned;
-            }
-            cols=w;cached=0;cache.clear();
-        }
-        int pad=cols>=30?3:1;
-        for(size_t i=cached;i<lines.size();++i){
-            auto& l=lines[i];
-            l.row=cache.size();
-            if(i==pinned)anchor=int(l.row);
-            render(l,pad,i+1<lines.size());
-            if(i+1<lines.size()){cached=i+1;fixed=cache.size();}
-        }
-    }
-    void render(const Line& l,int pad,bool complete){
-        const auto& role=l.role;
-        bool thought=role=="thinking",detail=role=="tool_input"||role=="tool_result";
-        bool status=role=="tool_ok"||role=="tool_fail";
-        if(detail&&!details)return;
-        W indent(pad,' ');
-        if(l.first&&!status){
-            if(!cache.empty()&&!detail&&role!="usage")cache.emplace_back();
-            W label=role=="user"?sky+L"你":role=="assistant"?mint+L"Nil":
-                thought?muted+(thinking?L"思考":L"思考 · 已折叠"):
-                role=="tool"||role=="tool_start"?gold+L"工具":
-                detail?muted+(role=="tool_input"?L"参数":L"结果"):
-                role=="usage"?sky+L"本次用量":role=="error"?red+L"错误":muted+L"系统";
-            W hint=thought?L"Ctrl+T":role=="tool_start"?L"Ctrl+O":L"";
-            W action=thought?(thinking?L"折叠":L"展开"):(details?L"折叠详情":L"展开详情");
-            if(!hint.empty()&&cols>=30)label+=muted+L"   "+hint+L" "+action;
-            if(thought&&!thinking&&cols<30)label=muted+L"思考 …";
-            cache.push_back(indent+bold+label);
-        }
-        if((thought&&!thinking)||(!complete&&l.text.empty()))return;
-        bool fence=l.text.rfind(L"```",0)==0;
-        W color=ink;
-        if(role=="error"||role=="tool_fail")color=red+bold;
-        else if(role=="tool_ok")color=mint+bold;
-        else if(role=="tool_start")color=gold+bold;
-        else if(role=="usage")color=sky;
-        else if(thought||role=="system"||role=="tool")color=muted;
-        else if(!detail){
-            if(fence)color=sky;
-            else if(l.text.rfind(L"+",0)==0)color=mint;
-            else if(l.text.rfind(L"-",0)==0&&l.text.rfind(L"- ",0)!=0)color=red;
-            else if(l.code)color=sky;
-            else if(l.text.rfind(L"#",0)==0)color=bold+ink;
-        }
-        if(thought||detail){indent+=muted+L"│ ";pad+=2;}
-        W prefix=(detail||l.code||fence?panel:L"")+indent+color;
-        for(auto r:wrap(l.text,max(2,cols-pad-1)))cache.push_back(prefix+l.text.substr(r.begin,r.end-r.begin));
-    }
-    size_t fixed=0;
-    void invalidateTail(){cache.resize(cached?fixed:0);}
-    void scroll(int amount){
-        int end=max(0,int(cache.size())-page);
-        anchor=max(0,(anchor<0?end:anchor)+amount);
-        if(anchor>=end)anchor=-1;
-    }
-};
+#include "richtext.hpp"
 
 struct Frame{vector<W> rows;int x=0,y=0;};
+
+bool contains(const W& line,const W& q,bool prefix=false){
+    if(q.empty())return true;
+    if(line.size()<q.size())return false;
+    return FindNLSStringEx(LOCALE_NAME_INVARIANT,(prefix?FIND_STARTSWITH:FIND_FROMSTART)|NORM_IGNORECASE,
+        line.data(),int(line.size()),q.data(),int(q.size()),nullptr,nullptr,nullptr,0)>=0;
+}
+int wordLeft(const W& t,int p){
+    while(p&&iswspace(t[p-1]))--p;
+    while(p&&!iswspace(t[p-1]))--p;
+    return p;
+}
+int wordRight(const W& t,int p){
+    while(p<int(t.size())&&!iswspace(t[p]))++p;
+    while(p<int(t.size())&&iswspace(t[p]))++p;
+    return p;
+}
 struct View {
     TuiStatus state;
     Log log;
@@ -283,6 +202,58 @@ struct View {
     W picker,current;
     ULONGLONG started=0;
     std::function<void()> cancel;
+    Tui::Paths paths;
+    Tui::Remember remember;
+    Draft original;
+    bool searching=false;
+    int mention=-1,ignored=-1;
+    vector<W> matches;
+
+    bool selecting() const{return searching||mention>=0;}
+    void closeList(){
+        if(searching){draft=std::move(original);searching=false;}
+        ignored=mention;
+        matches.clear();mention=-1;choice=0;dismissed=true;note.clear();
+    }
+    void refresh(){
+        matches.clear();mention=-1;choice=0;
+        const W& t=draft.text;
+        if(modal||hidden||!picker.empty())return;
+        if(searching){
+            if(!authPrefix(t))for(auto i=history.rbegin();i!=history.rend();++i)
+                if(contains(*i,t))matches.push_back(*i);
+            return;
+        }
+        if(!paths||dismissed||!draft.pos||t[0]=='/'||t[0]=='!'||authPrefix(t))return;
+        int p=draft.pos;
+        auto at=t.rfind(L'@',p-1);
+        if(at==W::npos||int(at)==ignored||p-at>1024)return;
+        // Keep email addresses literal, but allow a mention directly after Chinese text.
+        if(at&&((t[at-1]<128&&iswalnum(t[at-1]))||t[at-1]=='_'||t[at-1]=='@'))return;
+        W q=t.substr(at+1,p-at-1);
+        if(!q.empty()&&q.front()=='"')q.erase(0,1);
+        if(q.find_first_of(L"\"\r\n\t")!=W::npos)return;
+        std::replace(q.begin(),q.end(),L'\\',L'/');
+        mention=int(at);
+        for(auto& path:paths(utf(q)))if(!path.empty())matches.push_back(wide(path));
+    }
+    void complete(){
+        if(matches.empty()){note=L"没有匹配项 · Esc 返回";return;}
+        W item=matches[choice];
+        if(searching){
+            closeList();draft.set(std::move(item));back=0;
+            return;
+        }
+        bool directory=item.back()=='/';
+        bool quote=item.find(L' ')!=W::npos||draft.text[mention+1]=='"';
+        int end=draft.pos;
+        if(draft.text[end]=='"')++end;
+        W ref=quote?L"@\""+item:L"@"+item;
+        if(!directory)ref+=quote?L"\" ":L" ";
+        draft.replace(mention,end,ref);
+        if(directory)changed();
+        else closeList();
+    }
 
     vector<Command> menu() const{
         vector<Command> v;
@@ -296,26 +267,32 @@ struct View {
             return v;
         }
         const auto& t=draft.text;
-        if(modal||dismissed||t.empty()||t[0]!='/'||t.find_first_of(L" \n")!=W::npos)return v;
+        if(modal||hidden||selecting()||dismissed||t.empty()||t[0]!='/'||t.find_first_of(L" \n\t")!=W::npos)return v;
         W q=t.substr(1);
         for(auto c:commands)if(W(c.id).find(q)==1)v.push_back(c);
         for(auto c:commands)if(W(c.id).find(q)!=1&&(W(c.id).find(q)!=W::npos||W(c.hint).find(q)!=W::npos))v.push_back(c);
         return v;
     }
-    void changed(){choice=0;dismissed=false;note.clear();}
+    void changed(){
+        if(ignored>=0&&(draft.pos<=ignored||draft.text[ignored]!='@'))ignored=-1;
+        dismissed=false;note.clear();back=0;refresh();
+    }
     void browse(int dir){
-        int index=back+dir;
-        if(index<0||index>int(history.size())||modal)return;
+        if(modal||hidden)return;
         if(!back)stash=draft;
+        int index=back+dir;
+        while(index>0&&index<=int(history.size())&&
+              !contains(history[history.size()-index],stash.text,true))index+=dir;
+        if(index<0||index>int(history.size()))return;
         back=index;
         if(index)draft.set(history[history.size()-index]);
         else draft=stash;
-        changed();dismissed=true;
+        closeList();
     }
     void receive(W line){
         answer=std::move(line);waiting=false;
         if(!modal&&!answer.empty()){
-            if(history.empty()||history.back()!=answer)history.push_back(answer);
+            if((history.empty()||history.back()!=answer)&&(!remember||remember(utf(answer))))history.push_back(answer);
             if(history.size()>200)history.erase(history.begin());
             log.add("user",answer);
             pause=answer==L"/auth"||answer==L"/auth temp";
@@ -353,11 +330,21 @@ struct View {
         for(auto c:s){
             if(c==13||c==10){
                 if(!hidden&&!(last==13&&c==10))w+='\n';
-            }else if(c==9)w+=L"    ";
+            }else if(c==9)w+=L'\t';
             else if(c>=32&&(c<127||c>=160))w+=c;
             last=c;
         }
-        draft.insert(w);changed();
+        if(w.empty())return;
+        draft.insert(w);
+        if(!modal&&!searching&&!hidden&&!authPrefix(draft.text)){
+            int lines=1+int(std::count(w.begin(),w.end(),L'\n'));
+            if(lines>=8||w.size()>=800){
+                draft.foldEnd=draft.pos;draft.foldBegin=draft.pos-int(w.size());
+                draft.folded=true;draft.lines=lines;
+            }
+        }
+        changed();
+        if(!searching&&(draft.folded||w.find(L'\n')!=W::npos))closeList();
     }
     void key(int k,wchar_t c,bool ctrl=false,bool shift=false){
         auto& t=draft.text;auto& p=draft.pos;
@@ -374,6 +361,26 @@ struct View {
                 picker.clear();changed();
             }
             return;
+        }
+        if(ctrl&&k=='R'&&!modal&&!hidden){
+            if(!searching){
+                original=std::move(draft);draft={};searching=true;changed();
+            }else if(!matches.empty())choice=(choice+1)%int(matches.size());
+            return;
+        }
+        if(ctrl&&k=='P'&&draft.lines){
+            draft.folded=!draft.folded;
+            if(draft.folded)draft.pos=draft.foldEnd;
+            closeList();return;
+        }
+        if(selecting()){
+            if(k==VK_ESCAPE||(ctrl&&k=='C')){closeList();return;}
+            if((k==VK_RETURN||k==VK_TAB)&&!shift&&!ctrl&&c!=10){complete();return;}
+            if(k==VK_UP||k==VK_DOWN){
+                int n=int(matches.size());
+                if(n)choice=(choice+n+(k==VK_UP?-1:1))%n;
+                return;
+            }
         }
         if(ctrl&&(k=='T'||k=='O')){
             bool& visible=k=='T'?log.thinking:log.details;
@@ -393,8 +400,8 @@ struct View {
             else log.anchor=-1;
             return;
         }
-        if(ctrl&&k=='D'&&t.empty()&&!modal&&!running&&waiting){quit=true;waiting=false;return;}
-        if(ctrl&&k=='V'){
+        if(ctrl&&k=='D'&&t.empty()&&!modal&&!searching&&!running&&waiting){quit=true;waiting=false;return;}
+        if(ctrl&&k=='V'||shift&&k==VK_INSERT){
             if(OpenClipboard(nullptr)){
                 HANDLE h=GetClipboardData(CF_UNICODETEXT);
                 if(h)if(auto data=static_cast<const wchar_t*>(GlobalLock(h))){
@@ -405,6 +412,7 @@ struct View {
             return;
         }
         if(k==VK_UP||k==VK_DOWN){
+            if(!ctrl)draft.folded=false;
             int d=k==VK_UP?-1:1;
             if(!options.empty()&&!ctrl)choice=(choice+d+int(options.size()))%int(options.size());
             else if(ctrl||!draft.vertical(cols,d))browse(-d);
@@ -424,20 +432,78 @@ struct View {
             if(!hidden){draft.insert(L"\n");changed();}
             return;
         }
-        if(k==VK_HOME||ctrl&&k=='A'){p=ctrl||!p?0:int(t.rfind(L'\n',p-1)+1);return;}
-        if(k==VK_END||ctrl&&k=='E'){
-            log.anchor=-1;
-            auto e=t.find(L'\n',p);p=ctrl||e==W::npos?int(t.size()):int(e);return;
+        if(k==VK_END&&log.anchor>=0){log.anchor=-1;return;}
+        if(k==VK_HOME||k==VK_END||k==VK_LEFT||k==VK_RIGHT||ctrl&&(k=='A'||k=='E')){
+            draft.folded=false;
+            if(k==VK_HOME||k=='A')p=ctrl||!p?0:int(t.rfind(L'\n',p-1)+1);
+            else if(k==VK_LEFT)p=ctrl?wordLeft(t,p):prev(t,p);
+            else if(k==VK_RIGHT)p=ctrl?wordRight(t,p):next(t,p);
+            else{
+                auto e=t.find(L'\n',p);p=ctrl||e==W::npos?int(t.size()):int(e);
+            }
+            if(mention>=0)closeList();
+            return;
         }
-        if(k==VK_LEFT){p=prev(t,p);return;}
-        if(k==VK_RIGHT){p=next(t,p);return;}
         if(ctrl&&k=='U'){draft={};back=0;}
-        else if(k==VK_BACK){int i=prev(t,p);t.erase(i,p-i);p=i;}
-        else if(k==VK_DELETE)t.erase(p,next(t,p)-p);
+        else if(k==VK_BACK||ctrl&&k=='W'){
+            if(draft.folded&&p==draft.foldEnd){draft.folded=false;return;}
+            draft.replace(ctrl?wordLeft(t,p):prev(t,p),p);
+        }
+        else if(k==VK_DELETE)draft.replace(p,ctrl?wordRight(t,p):next(t,p));
         else if(k==VK_TAB&&!hidden)draft.insert(L"    ");
         else if(c>=32&&(c<127||c>=160))draft.insert(W(1,c));
         else return;
         changed();
+    }
+    bool pasting=false;
+    screen::W marker,pasted;
+    ULONGLONG escapeTime=0;
+    // Some ConPTY versions consume both paste delimiters. Collect contiguous
+    // text events until a short idle gap so embedded returns cannot submit.
+    W burst;
+    ULONGLONG burstTime=0;
+    void flushBurst(){
+        if(burst.empty())return;
+        W text;burst.swap(text);
+        auto cr=text.find(L'\r');
+        if(cr!=W::npos&&cr+1==text.size()){
+            text.pop_back();
+            if(!text.empty())paste(text);
+            key(VK_RETURN,13);
+        }else paste(text);
+    }
+    void input(KEY_EVENT_RECORD e){
+        wchar_t c=e.uChar.UnicodeChar;
+        if(!c&&(e.wVirtualKeyCode==VK_SHIFT||e.wVirtualKeyCode==VK_MENU||
+                e.wVirtualKeyCode==VK_CONTROL))return;
+        if(marker.empty()&&!pasting&&((c>=32&&c!=127)||
+           (c==13&&!(e.dwControlKeyState&(SHIFT_PRESSED|LEFT_CTRL_PRESSED|RIGHT_CTRL_PRESSED))))){
+            burst+=c;burstTime=GetTickCount64();return;
+        }
+        flushBurst();
+        if(!pause)process(e);
+    }
+    void process(KEY_EVENT_RECORD e){
+        wchar_t c=e.uChar.UnicodeChar;
+        bool ctrl=(e.dwControlKeyState&(LEFT_CTRL_PRESSED|RIGHT_CTRL_PRESSED))!=0;
+        bool shift=(e.dwControlKeyState&SHIFT_PRESSED)!=0;
+        // Modifier key-downs can be interleaved with the paste delimiters by ConPTY.
+        if(!c&&(pasting||e.wVirtualKeyCode==VK_SHIFT||e.wVirtualKeyCode==VK_CONTROL||
+                e.wVirtualKeyCode==VK_MENU))return;
+        if(!marker.empty()||c==27){
+            marker+=c;escapeTime=GetTickCount64();
+            screen::W target=pasting?L"\x1b[201~":L"\x1b[200~";
+            if(marker==target){
+                if(pasting){paste(pasted);pasted.clear();}
+                pasting=!pasting;marker.clear();return;
+            }
+            if(target.find(marker)==0)return;
+            if(pasting)pasted+=marker.substr(0,marker.size()-1);
+            else key(VK_ESCAPE,27);
+            marker.clear();
+        }
+        if(pasting){pasted+=c;return;}
+        key(e.wVirtualKeyCode,c,ctrl,shift);
     }
     Frame draw(int w,int h){
         Frame f;
@@ -464,9 +530,17 @@ struct View {
             W(max(0,space-width(path)),' ')+ (running?gold:mint)+right;
         W prompt=flat(wide(state.prompt));
         if(prompt.empty()||prompt==L"nil> "||modal)prompt=hidden?L"密钥  ":L"› ";
+        if(searching)prompt=L"历史 › ";
         prompt=clip(prompt,w/3);
         cols=w-margin-width(prompt)-1;
         W input=hidden?W(draft.text.size(),L'•'):draft.text;
+        int pos=draft.pos;
+        if(draft.folded&&!hidden&&!authPrefix(input)){
+            W tag=L"[粘贴 "+to_wstring(draft.lines)+L" 行 · Ctrl+P 展开]";
+            input.replace(draft.foldBegin,draft.foldEnd-draft.foldBegin,tag);
+            pos+=int(tag.size())-(draft.foldEnd-draft.foldBegin);
+        }
+        std::replace(input.begin(),input.end(),L'\t',L'→');
         if(!hidden&&authPrefix(input)&&input.size()>5){
             bool command=false;
             for(W option:{L"/auth clear",L"/auth status",L"/auth temp"})
@@ -474,7 +548,7 @@ struct View {
             if(!command)input.replace(5,W::npos,W(input.size()-5,L'•'));
         }
         auto rows=wrap(input,cols,true);
-        int cursor=locate(rows,draft.pos);
+        int cursor=locate(rows,pos);
         int count=min(max(1,h/3),int(rows.size()));
         int start=max(0,cursor-count+1);
         int edit=h-1-count;
@@ -484,24 +558,34 @@ struct View {
         W rest=h>=10?footerRow(remaining,room,true):L"";
         int bar=picker.empty()?edit-(h>=7)-!rest.empty():edit;
         auto opts=menu();
-        int popup=min({int(opts.size()),5,max(0,bar-2)});
-        if(!popup&&!opts.empty()&&bar>1)popup=1;
+        int total=selecting()?max(1,int(matches.size())):int(opts.size());
+        int popup=min({total,5,max(0,bar-2)});
+        if(!popup&&total&&bar>1)popup=1;
         log.page=bar-popup-1;
         log.invalidateTail();log.layout(w);
         int end=max(0,int(log.cache.size())-log.page);
         int top=log.anchor<0?end:min(log.anchor,end);
         for(int n=0;n<log.page&&top+n<int(log.cache.size());++n)f.rows[1+n]=log.cache[top+n];
-        if(history.empty()&&!end&&log.page>=9+int(log.cache.size())&&!modal&&!running){
+        if(!end&&log.page>=9+int(log.cache.size())&&!modal&&!running&&!selecting()){
             int y=3+int(log.cache.size());
             f.rows[y]=gap+mint+clip(L"从这里开始",w-margin);
             int i=0;
-            for(auto s:{L"/sessions    查找最近会话",L"/model       选择模型",L"/help        查看命令和快捷键"})
+            for(auto s:{L"/sessions    查找最近会话",L"@            引用项目路径",L"Ctrl+R       搜索输入历史",L"/help        查看命令和快捷键"})
                 f.rows[y+2+i++]=gap+muted+clip(s,w-margin);
         }
         int offset=max(0,choice-popup+1);
         for(int i=0;i<popup;++i){
-            auto cmd=opts[offset+i];
             bool sel=offset+i==choice;
+            if(selecting()){
+                W line=matches.empty()?L"无匹配 · Esc 返回":flat(matches[offset+i]);
+                if(!searching&&width(line)>room-2){
+                    auto slash=line.rfind(L'/',line.size()-2);
+                    if(slash!=W::npos)line=L"…/"+line.substr(slash+1);
+                }
+                f.rows[bar-popup+i]=(sel?selected:panel)+gap+(sel?mint+L"› ":ink+L"  ")+clip(line,room-2);
+                continue;
+            }
+            auto cmd=opts[offset+i];
             W id=cmd.id;
             if(!picker.empty()){
                 W label=id;
@@ -535,14 +619,20 @@ struct View {
             auto r=rows[start+n];
             W s=input.substr(r.begin,r.end-r.begin);
             bool empty=input.empty();
-            if(empty)s=clip(hidden?L"输入已隐藏":modal?L"请输入回复":running?
-                L"继续输入，Enter 排队…":L"输入任务，或键入 / 查找命令…",cols);
+            if(empty)s=clip(hidden?L"输入已隐藏":modal?L"请输入回复":searching?L"输入关键词搜索历史":running?
+                L"继续输入，Enter 排队…":L"输入任务，/ 查找命令，@ 引用路径…",cols);
             f.rows[edit+n]=panel+gap+mint+(n?W(width(prompt),' '):prompt)+(empty?muted:ink)+s;
         }
-        f.y=edit+cursor-start;f.x=margin+width(prompt)+width(input.substr(rows[cursor].begin,draft.pos-rows[cursor].begin));
+        f.y=edit+cursor-start;f.x=margin+width(prompt)+width(input.substr(rows[cursor].begin,pos-rows[cursor].begin));
         W help=modal?L"Enter 确认   Esc 取消":running?L"Esc 中断   Enter 排队   Ctrl+J 换行":
             !opts.empty()?L"↑↓ 选择   Tab 补全   Esc 关闭   "+to_wstring(choice+1)+L"/"+to_wstring(opts.size()):
-            L"Enter 发送   Ctrl+J 换行   ↑↓ 历史   PgUp/PgDn 翻页   Ctrl+D 退出";
+            L"Enter 发送   Ctrl+J 换行   Ctrl+R 历史   PgUp/PgDn 翻页   Ctrl+D 退出";
+        if(draft.lines)help=W(L"Ctrl+P ")+(draft.folded?L"展开":L"折叠")+L"   "+help;
+        if(selecting()){
+            flags.clear();
+            help=W(searching?L"历史 ":L"路径 ")+to_wstring(matches.empty()?0:choice+1)+L"/"+to_wstring(matches.size())+
+                L"  ↑↓ 选择   Tab/Enter 插入   Esc 取消";
+        }
         f.rows.back()=gap+(note.empty()?muted:gold)+clip(note.empty()?flags+help:note,w-margin);
         return f;
     }
@@ -614,30 +704,8 @@ struct Tui::Impl:screen::View {
         {std::lock_guard lock(mu);stop=true;}
         if(worker.joinable())worker.join();
     }
-    bool pasting=false;
-    screen::W marker,pasted;
-    ULONGLONG escapeTime=0;
-    void process(KEY_EVENT_RECORD e){
-        wchar_t c=e.uChar.UnicodeChar;
-        bool ctrl=(e.dwControlKeyState&(LEFT_CTRL_PRESSED|RIGHT_CTRL_PRESSED))!=0;
-        bool shift=(e.dwControlKeyState&SHIFT_PRESSED)!=0;
-        if(!marker.empty()||c==27){
-            marker+=c;escapeTime=GetTickCount64();
-            screen::W target=pasting?L"\x1b[201~":L"\x1b[200~";
-            if(marker==target){
-                if(pasting){paste(pasted);pasted.clear();}
-                pasting=!pasting;marker.clear();return;
-            }
-            if(target.find(marker)==0)return;
-            if(pasting)pasted+=marker.substr(0,marker.size()-1);
-            else key(VK_ESCAPE,27);
-            marker.clear();
-        }
-        if(pasting){pasted+=c;return;}
-        key(e.wVirtualKeyCode,c,ctrl,shift);
-    }
     void loop(){
-        ULONGLONG tick=0;
+        ULONGLONG tick=0,retry=0;
         while(true){
             DWORD event=WaitForSingleObject(term.in,12);
             std::unique_lock lock(mu);
@@ -656,14 +724,14 @@ struct Tui::Impl:screen::View {
                     auto& mouse=record.Event.MouseEvent;
                     if(record.EventType==MOUSE_EVENT&&mouse.dwEventFlags==MOUSE_WHEELED){
                         bool up=short(HIWORD(mouse.dwButtonState))>0;
-                        if(!picker.empty())key(up?VK_UP:VK_DOWN,0);
+                        if(!picker.empty()||selecting())key(up?VK_UP:VK_DOWN,0);
                         else log.scroll(up?-3:3);
                         dirty=true;
                     }else if(record.EventType==KEY_EVENT){
                         auto e=record.Event.KeyEvent;
                         if(e.bKeyDown||e.wVirtualKeyCode==VK_MENU&&e.uChar.UnicodeChar){
                             bool fromInput=waiting;
-                            for(int j=0;j<e.wRepeatCount&&!pause;++j)process(e);
+                            for(int j=0;j<e.wRepeatCount&&!pause;++j)input(e);
                             if(fromInput&&!waiting){dirty=true;break;}
                             dirty=true;
                         }
@@ -671,8 +739,14 @@ struct Tui::Impl:screen::View {
                 }
             }
             auto now=GetTickCount64();
-            if(!marker.empty()&&now-escapeTime>45){
-                if(!pasting)key(VK_ESCAPE,27);
+            if(!burst.empty()&&now-burstTime>=16){flushBurst();dirty=true;}
+            // Index construction runs in the background and may trail the first keystroke.
+            if(mention>=0&&matches.empty()&&now>=retry){
+                retry=now+500;refresh();
+                if(!matches.empty()){note.clear();dirty=true;}
+            }
+            if(!pasting&&!marker.empty()&&now-escapeTime>45){
+                key(VK_ESCAPE,27);
                 marker.clear();dirty=true;
             }
             if(!waiting)ready.notify_one();
@@ -684,6 +758,15 @@ struct Tui::Impl:screen::View {
 Tui::Tui(std::function<void()> fn):p(std::make_unique<Impl>(std::move(fn))){}
 Tui::~Tui()=default;
 bool Tui::active()const{return p->term.active;}
+void Tui::sources(Paths paths,std::vector<std::string> history,Remember remember){
+    std::lock_guard lock(p->mu);
+    p->paths=std::move(paths);p->remember=std::move(remember);
+    for(auto& line:history)if(!line.empty()&&!authPrefix(line)&&(!p->remember||p->remember(line)))
+        p->history.push_back(screen::wide(line));
+    if(p->history.size()>200)p->history.erase(p->history.begin(),p->history.end()-200);
+    if(p->picker.empty())p->refresh();
+    p->dirty=true;
+}
 void Tui::update(const TuiStatus& state){
     std::lock_guard lock(p->mu);p->state=state;p->dirty=true;
 }
@@ -702,6 +785,7 @@ bool Tui::read(std::string& line,bool hidden,bool modal){
     p->pause=false;p->running=false;p->waiting=true;p->dirty=true;
     p->modal=modal||hidden;p->hidden=hidden;p->note.clear();
     if(p->modal){
+        p->closeList();
         p->saved=std::move(p->draft);p->draft={};p->log.anchor=-1;
     }else if(!p->queue.empty()){
         p->receive(std::move(p->queue.front()));p->queue.pop_front();

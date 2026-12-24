@@ -19,6 +19,77 @@ W transcript(const Frame& f){
     return all;
 }
 int main(){
+    View burst;
+    burst.waiting=true;
+    for(auto c:W(L"一\r二\r三\r四\r五\r六\r七\r八\r")){
+        KEY_EVENT_RECORD event{};
+        event.uChar.UnicodeChar=c;
+        event.wVirtualKeyCode=c==13?VK_RETURN:0;
+        burst.input(event);
+    }
+    burst.flushBurst();
+    if(!burst.waiting||!burst.draft.folded||burst.draft.text!=L"一\n二\n三\n四\n五\n六\n七\n八\n")return 56;
+    View editor;
+    editor.waiting=true;
+    editor.paths=[](const std::string& q)->std::vector<std::string>{
+        if(q=="中文 目录/")return {"中文 目录/例子 1.cpp"};
+        if(q.empty()||q=="中文")return {"src/","中文 目录/"};
+        return {};
+    };
+    editor.paste(L"请看后文");
+    editor.key(VK_LEFT,0);editor.key(VK_LEFT,0);
+    editor.paste(L"@\"中文");
+    if(transcript(editor.draw(50,15)).find(L"中文 目录/")==W::npos)return 40;
+    editor.key(VK_DOWN,0);editor.key(VK_TAB,9);
+    if(editor.draft.text!=L"请看@\"中文 目录/后文"||editor.matches.size()!=1)return 41;
+    editor.key(VK_RETURN,13);
+    if(editor.draft.text!=L"请看@\"中文 目录/例子 1.cpp\" 后文"||!editor.waiting)return 42;
+    editor.paste(L"更多");
+    if(editor.selecting())return 43;
+    editor.paste(L" @missing");
+    editor.key(VK_RETURN,13);
+    if(!editor.waiting||!editor.matches.empty())return 44;
+    editor.key(VK_ESCAPE,27);
+    editor.history={L"旧记录",L"写 README\n下一行",L"写 Readme.md"};
+    Draft before=editor.draft;
+    editor.key('R',18,true);
+    editor.paste(L"readme");
+    if(editor.matches.size()!=2||transcript(editor.draw(44,15)).find(L"下一行")==W::npos)return 45;
+    editor.key(VK_ESCAPE,27);
+    if(editor.draft.text!=before.text||editor.draft.pos!=before.pos)return 46;
+    editor.key('R',18,true);editor.key(VK_DOWN,0);editor.key(VK_RETURN,13);
+    if(editor.draft.text!=editor.history[1]||!editor.waiting)return 47;
+    editor.key('U',21,true);editor.paste(L"写");
+    editor.key(VK_UP,0);editor.key(VK_UP,0);editor.key(VK_UP,0,true);
+    if(editor.draft.text!=editor.history[1])return 48;
+    editor.key(VK_DOWN,0,true);editor.key(VK_DOWN,0,true);
+    if(editor.draft.text!=L"写")return 49;
+    editor.key('U',21,true);
+    editor.paste(L"前言");
+    W raw=L"\t片段😀\r\n2\r\n3\n4\n5\n6\n7\n8\n";
+    W normalized=L"\t片段😀\n2\n3\n4\n5\n6\n7\n8\n";
+    for(auto c:L"\x1b[200~"+raw+L"\x1b[201~"){
+        KEY_EVENT_RECORD event{};
+        event.uChar.UnicodeChar=c;
+        event.wVirtualKeyCode=c==13?VK_RETURN:0;
+        editor.process(event);
+        if(c=='['){event.uChar.UnicodeChar=0;event.wVirtualKeyCode=VK_SHIFT;editor.process(event);}
+    }
+    if(!editor.waiting||!editor.draft.folded||editor.draft.text!=L"前言"+normalized)return 50;
+    editor.paste(L" 后记");
+    if(transcript(editor.draw(60,28)).find(L"粘贴 9 行")==W::npos)return 51;
+    editor.key('P',16,true);
+    if(transcript(editor.draw(60,32)).find(L"片段😀")==W::npos)return 52;
+    editor.key('P',16,true);
+    editor.key(VK_LEFT,0);editor.key(VK_BACK,0);
+    if(editor.draft.folded||editor.draft.text!=L"前言"+normalized.substr(0,normalized.size()-2)+L"\n 后记")return 53;
+    editor.key('U',21,true);
+    editor.paste(L"hello 中文😀");
+    editor.key(VK_LEFT,0,true);editor.key(VK_DELETE,0,true);
+    if(editor.draft.text!=L"hello ")return 54;
+    editor.modal=editor.hidden=true;
+    editor.key('R',18,true);editor.paste(L"@中文");
+    if(editor.selecting()||transcript(editor.draw(60,16)).find(L"@中文")!=W::npos)return 55;
     View auth;
     auth.waiting=true;
     auth.paste(L"  /AUTH sk-FAKE-CREDENTIAL");

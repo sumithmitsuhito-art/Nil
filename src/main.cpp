@@ -1,5 +1,6 @@
 #include "nil.hpp"
 #include "tui.hpp"
+#include "workflow.hpp"
 #include "auth.hpp"
 #include <windows.h>
 #include <iostream>
@@ -65,7 +66,7 @@ struct Console {
         return !w.empty()||!cancelled;
     }
 };
-static const char* help=R"(Nil 0.4.3   Windows / DeepSeek Messages
+static const char* help=R"(Nil 0.5.0   Windows / DeepSeek Messages
 nil [--cwd DIR] [--safe] [--plain] [--trust] [--no-session | --continue | --resume [ID]] [任务]
 nil [-p | --json] [--trust] [--cwd DIR] 任务
 nil doctor | --version | --help
@@ -80,6 +81,7 @@ nil doctor | --version | --help
 /archive ID  /restore ID  /delete ID [confirm]  /export [confirm ]路径.md|路径.jsonl
 /compact [重点]  /window [tokens]  /retry
 全屏 Ctrl+T 切换思考显示，Ctrl+O 切换工具详情
+@ 补全路径，Ctrl+R 搜索输入历史，Ctrl+P 展开或折叠大段粘贴
 /skills  /agents  /jobs  /terminal  /diff  !命令  /quit
 )";
 static void fresh(Context& c){
@@ -122,7 +124,7 @@ int cli(int argc,wchar_t** argv){
     for(int i=1;i<argc;++i){
         string a=fs::path(argv[i]).u8string();
         if(a=="--help"||a=="--version"){
-            std::cout<<(a=="--help"?help:"Nil 0.4.3\n")<<(c.root/"data").u8string()<<"\n";return 0;
+            std::cout<<(a=="--help"?help:"Nil 0.5.0\n")<<(c.root/"data").u8string()<<"\n";return 0;
         }else if(a=="--cwd"&&i+1<argc)c.cwd=argv[++i];
         else if(a=="--plain")plain=true;
         else if(a=="--safe")c.safe=true;
@@ -168,6 +170,7 @@ int cli(int argc,wchar_t** argv){
         if(!screen->active())screen.reset();
     }
     if(screen){
+        screen->sources(pathSource(c.cwd,fs::u8path(project)),projectInputs(c),rememberInput);
         c.display=[&](const string& s,const string& role){screen->write(s,role);};
         c.progress=[&](string status){
             string info=usageFooter(c);

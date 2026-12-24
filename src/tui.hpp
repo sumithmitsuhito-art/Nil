@@ -3,6 +3,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace nil {
 // A pasted /auth line must never fall through to a normal prompt.
@@ -30,6 +31,9 @@ public:
     explicit Tui(std::function<void()> cancel);
     ~Tui();
     bool active() const;
+    using Paths=std::function<std::vector<std::string>(const std::string&)>;
+    using Remember=std::function<bool(const std::string&)>;
+    void sources(Paths,std::vector<std::string> history,Remember);
     bool read(std::string& line,bool hidden=false,bool modal=false);
     void update(const TuiStatus&);
     void write(const std::string& text,const std::string& role="system");
