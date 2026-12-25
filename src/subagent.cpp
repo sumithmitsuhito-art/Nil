@@ -12,6 +12,7 @@ using namespace std::chrono;
 struct Agent {
     Context ctx;
     string parent,id,role,task,acceptance,status="queued",result,messages;
+    string selectedModel,selectedEffort;
     std::vector<fs::path> paths;
     std::vector<string> events;
     json checks=json::object(),changes=json::object(),settings,test,candidate;
@@ -61,6 +62,7 @@ json report(const Agent& a){
         }
     }
     return {{"agentId",a.id},{"parent",a.parent},{"role",a.role},{"task",a.task},{"status",a.status},
+        {"model",a.selectedModel},{"effort",a.selectedEffort},
         {"attempt",a.attempt},{"childSession",a.ctx.session},{"acceptance",a.acceptance},
         {"resumable",a.done&&!stopping},{"checks",checks},{"changedFiles",a.changes},{"candidate",a.candidate},
         {"openIssues",a.status=="completed"&&!checks.value("stale",false)?"":a.result},
@@ -272,8 +274,16 @@ json agentCall(Context& c,json args,bool user){
         ctx.root=c.root;
         ctx.key=c.key;
         ctx.session=c.session+"-"+a.id+"-"+std::to_string(GetTickCount64());
-        ctx.model=args.value("model",c.model);
-        ctx.thinking=args.value("effort",c.thinking);
+        ctx.model=c.childModel=="auto"?args.value("model",c.model):c.childModel;
+        ctx.models=c.models;
+        ctx.modelsTime=c.modelsTime;
+        ctx.thinking=c.childEffort=="auto"?args.value("effort",c.thinking):c.childEffort;
+        auto profileIt=ctx.models.find(ctx.model);
+        auto levels=profileIt==ctx.models.end()?ModelProfile{}.levels:profileIt->second.levels;
+        requireSkill(ctx.thinking.empty()||ctx.thinking=="off"||
+                     std::find(levels.begin(),levels.end(),ctx.thinking)!=levels.end(),
+                     "子任务所选模型不支持该推理档位，请检查 /child-thinking");
+        a.selectedModel=ctx.model;a.selectedEffort=ctx.thinking;
         a.timeout=args.value("timeoutMs",policy.value("timeoutMs",300000));
         int budget=args.value("tokenBudget",policy.value("tokenBudget",30000));
         requireSkill(a.timeout>0&&a.timeout<=policy.at("timeoutMs")&&budget>0&&budget<=policy.at("tokenBudget"),"over budget");

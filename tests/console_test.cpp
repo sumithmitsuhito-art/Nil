@@ -143,6 +143,12 @@ int wmain(int argc,wchar_t** argv)try{
         ConsoleTest t;
         t.start(exe,L"");
         t.expect("输入 /auth");
+        t.send("/child-model\r");t.expect("子任务模型");
+        t.send("\x1b[B");t.expect("deepseek-flash");
+        t.send("\r");Sleep(100);
+        t.send("/child-thinking\r");t.expect("子任务推理");
+        t.send("\x1b[B");Sleep(80);t.send("\r");Sleep(100);
+        t.send("/models\r");t.expect("模型 deepseek-flash · 推理 off");
         t.send("/ui\r");t.expect("1/2 nil-default");
         t.send("\x1b[B");t.expect("2/2 nil-focus");
         t.send("\r");t.expect("当前界面 nil-focus");

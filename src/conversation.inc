@@ -96,6 +96,7 @@ json sessions(Context& c,const string& filter){
     return list;
 }
 struct Conversation {
+    RequestPrefix prefix;
     string session,name;
     bool archived=false;
     std::shared_ptr<void> lock;
@@ -121,9 +122,11 @@ struct Conversation {
         if(e.contains("finished")){checkpoints[running]=e.at("finished");running.clear();}
         if(e.contains("messages")){checkpoints.clear();running.clear();}
         if(e.contains("messages"))for(auto& m:e["messages"])messages.push_back(m);
-        if(e.contains("snapshot"))messages=e.at("snapshot");
+        if(e.contains("snapshot")){messages=e.at("snapshot");prefix={};}
         c.model=e.at("model");
         c.thinking=e.at("thinking");
+        c.childModel=e.value("childModel","auto");
+        c.childEffort=e.value("childEffort","auto");
         c.state["tokens"]=e.at("tokens");
         c.state["meter"]=e.value("meter",json{{"missing",e.at("tokens")==0?0:1}});
     }
@@ -135,7 +138,7 @@ struct Conversation {
             if(p>=target)throw runtime_error("会话树损坏");
             target=p;
         }
-        messages=json::array();parent=0;running.clear();checkpoints.clear();
+        prefix={};messages=json::array();parent=0;running.clear();checkpoints.clear();
         customWindow=false;window=modelContext;
         for(auto it=path.rbegin();it!=path.rend();++it)apply(c,tree.at(*it));
     }
@@ -166,7 +169,8 @@ struct Conversation {
             {"window",window},{"customWindow",customWindow},{"summaryTokens",summaryTokens},{"rate",rate},{"skills",versions(c)},
             {"meter",c.state.value("meter",json::object())}});
         e.update({{"id",id+1},{"parent",parent},{"child",c.child},{"project",c.state.at("project")},{"cwd",c.cwd.u8string()},
-            {"model",c.model},{"thinking",c.thinking},{"tokens",c.state.value("tokens",0LL)}});
+            {"model",c.model},{"thinking",c.thinking},{"childModel",c.childModel},{"childEffort",c.childEffort},
+            {"tokens",c.state.value("tokens",0LL)}});
         auto line=redact(e.dump(-1,' ',false,json::error_handler_t::replace),c.key);
         e=json::parse(line);
         if(!c.state.value("temporary",false)){
@@ -209,13 +213,16 @@ struct Conversation {
     }
 
     int estimate(const json& j)const{return int(j.dump().size()*rate)+1;}
-    int available()const{return std::min(window,modelContext)-8192-8192;}
+    int effective(const Context& c)const{
+        int cap=profile(c).window;
+        return customWindow?std::min(window,cap):cap;
+    }
     int outputLimit(Context& c,int overhead)const{
         auto budget=remainingBudget(c);
         if(budget<=0)throw runtime_error("已达到 token 预算");
-        int room=std::min(window,modelContext)-overhead-estimate(messages)-8192;
+        int room=effective(c)-overhead-estimate(messages)-8192;
         if(room<=0)throw runtime_error("上下文不足，请 /compact 或 /new");
-        return std::min({modelOutput,room,budget});
+        return std::min({profile(c).output,room,budget});
     }
     void request(Context& c,const json& body,Stream& reply,const Transport& send,bool summary){
         auto account=[&](bool interrupted){
@@ -235,6 +242,7 @@ struct Conversation {
     }
     // The summary and the entire recent suffix are committed together, after all requests succeed.
     void compact(Context& c,string focus,const Transport& send,int overhead,bool force){
+        auto available=[&]{return effective(c)-16384;};
         if(pending())throw runtime_error("调用未闭合");
         int before=estimate(messages);
         if(!force&&before+overhead<=available())return;
@@ -287,9 +295,10 @@ struct Conversation {
             int limit=int((available()-overhead)/rate)-int(instruction.size()+summary.size()+liveState.size())-1024;
             if(limit<1024||*c.cancel)throw runtime_error("摘要预算不足或取消");
             auto chunk=material.substr(pos,limit);pos+=chunk.size();
-            json req={{"model",c.model},{"stream",true},{"max_tokens",2048},{"thinking",{{"type","disabled"}}},
+            int limitOut=std::min(2048,profile(c).output);
+            json req={{"model",c.model},{"stream",true},{"max_tokens",limitOut},{"thinking",{{"type","disabled"}}},
                 {"system",instruction},{"messages",json::array({json{{"role","user"},{"content",summary+"\n"+clean(chunk)+liveState}}})}};
-            if(estimate(req)+2048>remainingBudget(c))throw runtime_error("摘要超出剩余预算");
+            if(estimate(req)+limitOut>remainingBudget(c))throw runtime_error("摘要超出剩余预算");
             auto quiet=c;quiet.display={};quiet.progress={};quiet.emit=[](string){};
             Stream reply{quiet};request(c,req,reply,send,true);
             if(reply.text.empty()||!reply.ids.empty()||*c.cancel)throw runtime_error("摘要无效或已取消");
@@ -410,14 +419,23 @@ void conversationCommand(Context& c,string command,string arg){
     if(command=="/sessions")c.emit(sessions(c,arg).dump(2)+"\n");
     else if(command=="/name")history.save(c,{{"name",arg},{"event","name"}});
     else if(command=="/usage")showUsage(c,history.summaryTokens);
+    else if(command=="/cache"){
+        auto& p=history.prefix;
+        c.emit("最近请求前缀 · "+(p.model.empty()?string("暂无"):p.model+" · "+p.reason)+
+            "\n顶层工具 "+std::to_string(p.tools.size())+" · 追加记录 "+std::to_string(p.events.size())+
+            " · 系统提示 "+std::to_string(p.system.size())+" 字节\n");
+        showUsage(c,history.summaryTokens);
+    }
     else if(command=="/session")c.emit(c.session+" "+history.name+" "+(c.state.value("temporary",false)?"临时":sessionPath(c).u8string())+" "+c.cwd.u8string()+" 节点 "+std::to_string(history.parent)+"\n"+versions(c).dump()+"\n"+agentStatus(c)+"\n");
     else if(command=="/window"){
-        if(!arg.empty()){
-            int n=nodeId(arg);if(n<24576||n>modelContext)throw runtime_error("窗口范围 24576..1048576");
+        if(arg=="auto"){
+            history.customWindow=false;history.window=modelContext;history.save(c,{{"event","window_auto"}});
+        }else if(!arg.empty()){
+            int n=nodeId(arg);if(n<24576||n>profile(c).window)throw runtime_error("窗口范围 24576.."+std::to_string(profile(c).window));
             history.window=n;history.customWindow=true;history.save(c,{{"event","window"}});
         }
-        c.emit("窗口 "+std::to_string(history.window)+(history.window>modelContext?"（有效上限 1048576）":"")+
-               "，输出上限 393216 tokens，按剩余上下文和预算调整，预留工具空间 8192。\n");
+        c.emit("有效窗口 "+std::to_string(history.effective(c))+(history.customWindow?"（手动 "+std::to_string(history.window)+"）":"（自动）")+
+               "，输出上限 "+std::to_string(profile(c).output)+" tokens，按剩余上下文和预算调整，预留工具空间 8192。\n");
     }else if(command=="/show")c.emit(redact(history.tree.at(nodeId(arg)).dump(2),c.key)+"\n");
     else if(command=="/export"){
         bool confirm=arg.rfind("confirm ",0)==0;
@@ -453,6 +471,7 @@ void conversationCommand(Context& c,string command,string arg){
         c.emit(command+" "+target.session+"\n");
     }else if(command=="/compact"){
         auto tools=catalog(c);
+        c.state["meter"]["turn"]=json::object();
         history.compact(c,arg,live(c),history.estimate(tools)+history.estimate(systemPrompt(c,tools)),true);
     }else if(command=="/tree"){
         if(!arg.empty()){

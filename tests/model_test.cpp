@@ -39,6 +39,21 @@ static void meterTest(){
     expect(fee(c.state["meter"])=="≈¥0.00025270");
     expect(c.state["meter"]["groups"].size()==2);
     expect(usageFooter(c).find("80.0%")!=string::npos);
+    auto& meter=c.state["meter"];
+    expect(meter.at("turn").at("requests")==2);
+    meter["children"]["a"]=meter.at("last");
+    meter["children"]["a"]["web"]=2;
+    expect(combinedUsage(meter).at("requests")==3&&combinedUsage(meter).at("web")==2);
+    expect(fee(combinedUsage(meter))=="≈¥0.01033590");
+    expect(measuredInput(json{{"input_tokens",50},{"cache_creation_input_tokens",nullptr}})==-1);
+    expect(measuredInput(json{{"input_tokens",-1}})==-1);
+    expect(measuredInput(json{{"input_tokens",5000000000LL}})==-1);
+    Stream partial{c};
+    partial.usage={{"input_tokens",20},{"output_tokens",5}};
+    partial.finalUsage=true;
+    expect(recordUsage(c,partial,false,false)==25&&fee(meter)=="费用未知");
+    partial.usage["output_tokens"]=-1;
+    expect(recordUsage(c,partial,false,true)==0&&meter.at("missing")==1);
     Conversation h;
     json old={{"model",c.model},{"thinking","high"},{"tokens",0},{"id",1},{"window",128000}};
     h.apply(c,old);
@@ -62,8 +77,73 @@ static void meterTest(){
     }catch(const std::runtime_error& e){blocked=string(e.what()).find("max_tokens")!=string::npos;}
     expect(blocked&&h.messages.empty()&&c.state["tokens"]==30200);
 }
-int wmain(int argc,wchar_t**){
+static void modelTest(){
+    Context c;
+    c.model="fast";c.thinking="high";c.key="mock-value";
+    auto sample=json::parse(R"({"data":[{"id":"fast","context_window":65536,"max_output_tokens":20480,
+        "input_modalities":["text","image"],"effort":{"supported_levels":["low","high"]},
+        "api_capabilities":{"anthropic_messages":{"system_prompt_update":"in-history","tool_update":"addition-only"}}},
+        {"id":"other","api_capabilities":{"other_protocol":{"tool_update":"addition-only"}}}]})");
+    auto now=std::time(nullptr);
+    installModels(c,sample,now,false);
+    expect(profile(c).image&&profile(c).inHistory&&profile(c).addition);
+    expect(modelOptions(c)==std::vector<string>({"fast","other"}));
+    expect(effortOptions(c)==std::vector<string>({"off","low","high"}));
+    Conversation h;
+    expect(h.effective(c)==65536&&h.outputLimit(c,0)==20480);
+    h.customWindow=true;h.window=25000;
+    expect(h.effective(c)==25000&&h.outputLimit(c,0)==25000-8192-h.estimate(h.messages));
+    c.thinking="max";
+    bool rejected=false;
+    try{checkEffort(c);}catch(...){rejected=true;}
+    expect(rejected);
+    c.model="other";checkEffort(c);
+    expect(!profile(c).addition&&!profile(c).image);
+    c.model="fast";
+    for(auto bad:{json(nullptr),json::array(),json("mock-value"),json("fast"),json("bad\nname")}){
+        auto wrong=sample;wrong["data"][1]["id"]=bad;
+        rejected=false;
+        try{installModels(c,wrong,now,false);}catch(...){rejected=true;}
+        expect(rejected&&c.models.size()==2&&profile(c).addition);
+    }
+    c.modelsTime=now-modelLifetime-1;
+    expect(!profile(c).addition&&!profile(c).inHistory);
+    c.modelsTime=now;
+    SkillText parts;
+    RequestPrefix p;
+    json tools=json::array({json{{"name","read"}}}),revs=json::object();
+    json messages=json::array({json{{"role","user"},{"content","go"}}});
+    auto prepare=[&]{p.prepare(c,"base",parts,tools,revs,messages);};
+    prepare();
+    messages.push_back({{"role","assistant"},{"content",json::array({json{{"type","tool_use"},{"id","1"}}})}});
+    messages.push_back({{"role","user"},{"content",json::array({json{{"type","tool_result"},{"tool_use_id","1"}}})}});
+    tools.push_back({{"name","probe"},{"description","v1"}});
+    revs["demo"]="r1";parts.instructions["demo"]="example";
+    prepare();
+    auto wire=p.render(messages);
+    expect(p.system=="base"&&p.tools.back().at("defer_loading")==true);
+    expect(wire.size()==4&&wire[2]==messages[2]&&wire[3].at("role")=="system");
+    expect(wire[3]["content"][1]["tool"]["name"]=="probe");
+    prepare();expect(wire==p.render(messages)&&messages.size()==3);
+    messages.push_back({{"role","assistant"},{"content","ok"}});
+    messages.push_back({{"role","user"},{"content","again"}});
+    parts.instructions["extra"]="next";
+    prepare();
+    expect(p.events.size()==2&&p.render(messages).back()==messages.back());
+    revs["demo"]="r2";prepare();
+    expect(p.events.empty()&&!p.tools.back().contains("defer_loading"));
+    tools.back()["description"]="v2";prepare();
+    expect(p.tools==tools&&p.render(messages)==messages);
+    tools.erase(1);revs.clear();parts.instructions.clear();prepare();
+    expect(p.tools.size()==1&&p.system=="base"&&p.events.empty());
+    c.model="other";prepare();tools.push_back({{"name","probe"}});prepare();
+    expect(p.tools==tools&&p.events.empty());
+    c.model="unknown";prepare();
+    expect(!p.incremental&&p.tools==tools);
+}
+int wmain(int argc,wchar_t** argv){
     try{
+        if(argc>1&&std::wstring(argv[1])==L"--models"){modelTest();return 0;}
         if(argc>1){meterTest();return 0;}
         transportTest();
         Context c;
@@ -115,6 +195,7 @@ int wmain(int argc,wchar_t**){
         };
         expect(loop(c,"test",fake)=="完成"&&request==2);
         expect(c.state.at("tokens")==210&&c.state["meter"]["hit"]==160);
+        expect(c.state["meter"]["turn"]["requests"]==2&&c.state["meter"]["last"].contains("firstMs"));
         expect(logs["thinking"]=="先检查\n"&&logs["assistant"]=="完成");
         expect(logs["tool_input"].find("你好")!=string::npos&&logs["tool_result"].find("bytes")!=string::npos);
         expect(logs["tool_ok"].find("write")!=string::npos&&logs["tool_fail"].find("unknown")!=string::npos);
@@ -170,8 +251,17 @@ int wmain(int argc,wchar_t**){
         conversationCommand(c,"/usage","");
         expect(transcript.find("压缩 offline")!=string::npos&&transcript.find("统计不全")!=string::npos);
         auto original=c.session;
+        c.childModel="fast";c.childEffort="low";
+        conversationCommand(c,"/child-model","fast");
+        conversationCommand(c,"/window","56000");
+        expect(history.effective(c)==56000);
+        conversationCommand(c,"/window","auto");
+        history=Conversation{};c.childModel="auto";c.childEffort="auto";
+        activate(c);
+        expect(c.childModel=="fast"&&c.childEffort=="low"&&!history.customWindow);
         duplicate(c,original,original+"-clone","");
         c.session+="-clone";activate(c);
+        expect(c.childModel=="fast"&&c.childEffort=="low");
         expect(history.messages.back()["content"]=="last");
         conversationCommand(c,"/archive",original);
         conversationCommand(c,"/restore",original);

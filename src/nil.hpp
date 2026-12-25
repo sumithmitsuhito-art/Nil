@@ -4,13 +4,23 @@
 #include <functional>
 #include <atomic>
 #include <memory>
+#include <map>
+#include <vector>
 namespace nil {
 using json=nlohmann::json;
 namespace fs=std::filesystem;
 using std::string;
+struct ModelProfile {
+    int window=1048576,output=393216;
+    bool addition=false,inHistory=false,image=false;
+    std::vector<string> levels={"low","high","max"};
+};
 struct Context {
     fs::path root,cwd;
     string session,model,thinking,key,rules;
+    string childModel="auto",childEffort="auto";
+    std::map<string,ModelProfile> models;
+    long long modelsTime=0;
     bool safe=false,child=false;
     std::shared_ptr<std::atomic_bool> cancel=std::make_shared<std::atomic_bool>(false);
     std::function<void(string)> emit;
@@ -40,6 +50,13 @@ string skillPrompt(Context&);
 void shutdownSkills(Context&);
 string runAgent(Context&, const string& prompt);
 string usageFooter(const Context&);
+string modelCache();
+void storeModelCache(const string&);
+void loadModels(Context&);
+void modelsCommand(Context&,const string&);
+ModelProfile profile(const Context&);
+std::vector<string> modelOptions(const Context&);
+std::vector<string> effortOptions(const Context&,bool child=false);
 }
 namespace nil {
 void initData();

@@ -70,7 +70,7 @@ struct Console {
         return !w.empty()||!cancelled;
     }
 };
-static const char* help=R"(Nil 0.7.0   Windows / DeepSeek Messages
+static const char* help=R"(Nil 0.8.0   Windows / DeepSeek Messages
 nil [--cwd DIR] [--safe] [--plain] [--trust] [--no-session | --continue | --resume [ID]] [任务]
 nil [-p | --json] [--trust] [--cwd DIR] 任务
 nil doctor | --version | --help
@@ -78,7 +78,9 @@ nil doctor | --version | --help
 --plain 使用逐行交互，输入或输出重定向时自动启用。
 --safe 使用应急逐行界面，禁用模型工具、委派和 Skill 自动加载。--no-session 不保存对话，文件操作仍生效。
 /auth 默认加密保存  /auth temp 仅本次  /auth status 查看来源  /auth clear 清除
-/model [ID]  /thinking [off|low|high|max]  /usage
+/model [ID]  /thinking [档位]  /usage  /cache 查看前缀变化与缓存统计
+/models 查看本地模型能力  /models refresh 联网更新 DeepSeek 清单
+/child-model [ID|auto]  /child-thinking [档位|auto]  选择后续子任务配置
 /context  /prompt  /rules  /pwd  /reload  /permissions [trust|revoke]
 /session  /new  /resume [ID]  /sessions [搜索词]  /view ID  /name 名称
 /tree [节点]  /show 节点  /fork [节点]  /clone  /fork-from ID
@@ -158,7 +160,7 @@ int cli(int argc,wchar_t** argv){
     for(int i=1;i<argc;++i){
         string a=fs::path(argv[i]).u8string();
         if(a=="--help"||a=="--version"){
-            std::cout<<(a=="--help"?help:"Nil 0.7.0\n")<<(c.root/"data").u8string()<<"\n";return 0;
+            std::cout<<(a=="--help"?help:"Nil 0.8.0\n")<<(c.root/"data").u8string()<<"\n";return 0;
         }else if(a=="--cwd"&&i+1<argc)c.cwd=argv[++i];
         else if(a=="--plain")plain=true;
         else if(a=="--safe")c.safe=true;
@@ -211,8 +213,13 @@ int cli(int argc,wchar_t** argv){
             if(temp)info+=" · 临时";
             if(c.safe)info+=" · safe";
             if(c.key.empty())info+=" · /auth";
-            screen->update({c.cwd.u8string(),c.model,c.thinking,status,info,trusted,
-                            c.state.value("ui",json::object()).value("prompt",""),c.session});
+            TuiStatus view{c.cwd.u8string(),c.model,c.thinking,status,info,trusted,
+                            c.state.value("ui",json::object()).value("prompt",""),c.session};
+            for(auto& id:modelOptions(c))view.models.push_back(fs::u8path(id).wstring());
+            for(auto& level:effortOptions(c))view.efforts.push_back(fs::u8path(level).wstring());
+            view.childModel=c.childModel;view.childEffort=c.childEffort;
+            for(auto& level:effortOptions(c,true))view.childEfforts.push_back(fs::u8path(level).wstring());
+            screen->update(view);
         };
         c.progress("");
     }
@@ -243,6 +250,7 @@ int cli(int argc,wchar_t** argv){
         if(screen)c.emit(warning);
         else std::cerr<<warning;
     }
+    loadModels(c);
     fresh(c);
     if(latest||resume){
         auto list=sessions(c);
@@ -321,25 +329,37 @@ int cli(int argc,wchar_t** argv){
                         c.emit(credentials.set(c.key,std::move(key),arg.empty()));
                     }
                     else throw runtime_error("请单独输入 /auth，不要附带密钥。");
-                }else if(cmd=="/model"||cmd=="/thinking"){
-                    auto& field=cmd=="/model"?c.model:c.thinking;
+                }else if(cmd=="/models")modelsCommand(c,arg);
+                else if(cmd=="/model"||cmd=="/thinking"||cmd=="/child-model"||cmd=="/child-thinking"){
+                    bool child=cmd.rfind("/child-",0)==0;
+                    bool model=cmd=="/model"||cmd=="/child-model";
+                    auto& field=child?(model?c.childModel:c.childEffort):(model?c.model:c.thinking);
                     if(arg.empty()&&terminal&&!screen){
-                        std::vector<string> options=cmd=="/model"?std::vector<string>{"deepseek-flash","deepseek-v4-pro"}:
-                                                                  std::vector<string>{"off","low","high","max"};
+                        auto options=model?modelOptions(c):effortOptions(c,child);
+                        if(child&&model)options.insert(options.begin(),"auto");
                         string menu="当前 "+field+"\n";
                         for(size_t i=0;i<options.size();++i)
                             menu+=std::to_string(i+1)+". "+options[i]+(options[i]==field?" ✓\n":"\n");
                         string choice;
                         if(!ask(menu+"输入编号，回车保留当前设置 > ",choice))break;
                         if(!choice.empty()){
-                            if(choice.size()!=1||choice[0]<'1'||size_t(choice[0]-'1')>=options.size())
+                            if(choice.size()>3||choice.find_first_not_of("0123456789")!=string::npos||
+                               std::stoi(choice)<1||size_t(std::stoi(choice))>options.size())
                                 throw runtime_error("编号无效，已保留当前设置");
-                            arg=options[choice[0]-'1'];
+                            arg=options[std::stoi(choice)-1];
                         }
                     }
-                    if(cmd=="/thinking"&&!arg.empty()&&arg!="off"&&arg!="low"&&arg!="high"&&arg!="max")throw runtime_error("off|low|high|max");
+                    auto levels=effortOptions(c,child);
+                    if(!model&&!arg.empty()&&std::find(levels.begin(),levels.end(),arg)==levels.end())
+                        throw runtime_error("当前模型可选档位 "+json(levels).dump());
+                    if(model&&!arg.empty()&&(arg.size()>96||arg.rfind("sk-",0)==0||
+                        arg.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")!=string::npos))
+                        throw runtime_error("模型 ID 无效");
                     if(!arg.empty()){field=arg;conversationCommand(c,cmd,arg);}
                     c.emit(field+"\n");
+                    levels=effortOptions(c,child);
+                    if(std::find(levels.begin(),levels.end(),child?c.childEffort:c.thinking)==levels.end())
+                        c.emit(child?"请用 /child-thinking 重新选择档位。\n":"请用 /thinking 重新选择档位。\n");
                 }else if(cmd=="/permissions"){
                     if(arg=="trust"||arg=="revoke"){
                         trust(c,arg=="trust");
@@ -354,6 +374,7 @@ int cli(int argc,wchar_t** argv){
                     next.state={{"project",project},{"temporary",temp},{"trusted",trusted}};
                     if(c.state.contains("agentPolicies"))next.state["agentPolicies"]=c.state["agentPolicies"];
                     fresh(next);
+                    next.childModel=next.childEffort="auto";
                     if(cmd=="/resume")openSession(next,arg);
                     else if(cmd!="/new")duplicate(c,cmd=="/fork-from"?arg:c.session,next.session,cmd=="/fork"?arg:"");
                     c=std::move(next);
@@ -363,7 +384,7 @@ int cli(int argc,wchar_t** argv){
                     c.emit(c.session+"\n");
                 }else if(cmd=="/tree"||cmd=="/context"||cmd=="/prompt"||cmd=="/compact"||cmd=="/name"||
                          cmd=="/sessions"||cmd=="/view"||cmd=="/archive"||cmd=="/restore"||cmd=="/delete"||
-                         cmd=="/window"||cmd=="/export"||cmd=="/show"||cmd=="/usage"||cmd=="/session")
+                         cmd=="/window"||cmd=="/export"||cmd=="/show"||cmd=="/usage"||cmd=="/cache"||cmd=="/session")
                     conversationCommand(c,cmd,arg);
                 else if(cmd=="/retry")line.clear();
                 else if(cmd=="/ui"){

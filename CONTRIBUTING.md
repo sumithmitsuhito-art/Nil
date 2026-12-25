@@ -24,7 +24,7 @@ ctest --test-dir build -C Release --output-on-failure
 |---|---|
 | `CMakeLists.txt`、`cmake/Runtime.cmake` | 版本、Windows 构建、测试注册、运行目录复制 |
 | `src/main.cpp`、`src/nil.hpp` | CLI、命令分发、主循环、共享接口 |
-| `src/model.cpp`、`src/usage.inc` | DeepSeek 流式协议、工具调用、用量与估价 |
+| `src/model.cpp`、`src/models.inc`、`src/prefix.inc`、`src/usage.inc` | DeepSeek 流式协议、工具调用、用量与估价 |
 | `src/conversation.inc`、`src/auth.hpp` | 会话、历史与上下文、凭据持久化 |
 | `src/runtime.cpp` | 文件工具、数据根、受管进程、Git Bash 和联网工具 |
 | `src/skills.cpp`、`src/skills.hpp`、`src/subagent.cpp` | Skill 生命周期和子任务调度 |
@@ -39,12 +39,12 @@ ctest --test-dir build -C Release --output-on-failure
 
 | 变更 | 对应 CTest | 额外需要验证 |
 |---|---|---|
-| 模型、协议、会话、计量 | `stream_replay`、`usage_replay` | 断流、工具结果配对、预算、压缩失败、日志恢复 |
+| 模型、协议、会话、计量 | `stream_replay`、`usage_replay`、`model_capabilities` | 断流、工具结果配对、预算、压缩失败、日志恢复 |
 | 密钥与数据根 | `credentials`、`cache_alias`、`doctor` | 虚构凭据、无明文、外部联接和只读路径 |
 | 主子任务与 Skill | `agents`、`skills`、`skill_loop` | 冲突、禁用、预算、版本失败回退，下一轮与新会话复用 |
 | 界面与检索 | `tui`、`workflow`、`richtext` | 实际控制台中文输入、滚动、粘贴、退出与窗口变化 |
 
-v0.7 默认注册 12 项。配置时追加 `-DNIL_UI_EXAMPLE=ON` 并重新构建，启用第 13 项 `console_ui`。在 build 目录运行 `.\Release\nil_console_test.exe (Resolve-Path .\Release\nil.exe).Path --bench` 可测量伪终端回显。历史测试 `runtime_test.cpp` 单独运行。模型回放只验证协议与本地逻辑，不能说明远端响应质量或实际费用。
+v0.8 默认注册 13 项。配置时追加 `-DNIL_UI_EXAMPLE=ON` 并重新构建，启用第 14 项 `console_ui`。在 build 目录运行 `.\Release\nil_console_test.exe (Resolve-Path .\Release\nil.exe).Path --bench` 可测量伪终端回显。历史测试 `runtime_test.cpp` 单独运行。模型回放只验证协议与本地逻辑，不能说明远端响应质量或实际费用。
 
 ### 手动回归
 

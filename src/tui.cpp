@@ -159,6 +159,9 @@ struct Command{const wchar_t* id;const wchar_t* hint;bool argument=false;};
 constexpr Command commands[]={
     {L"/help",L"帮助与快捷键"},{L"/sessions",L"会话列表 · 可加搜索词"},{L"/resume",L"恢复会话 ID",true},
     {L"/new",L"新建会话"},{L"/model",L"选择模型"},{L"/thinking",L"选择推理强度"},
+    {L"/models",L"查看模型能力 · refresh 联网更新"},
+    {L"/child-model",L"子任务模型"},{L"/child-thinking",L"子任务推理强度"},
+    {L"/cache",L"前缀变化与缓存统计"},
     {L"/auth",L"加密保存 · temp 临时 · status 状态 · clear 清除"},{L"/permissions",L"查看信任 · trust / revoke"},
     {L"/usage",L"用量统计"},{L"/context",L"上下文"},{L"/compact",L"压缩上下文"},{L"/window",L"上下文窗口"},
     {L"/session",L"当前会话"},{L"/tree",L"会话树"},{L"/show",L"查看节点",true},{L"/fork",L"从节点分支"},
@@ -349,6 +352,19 @@ struct View {
 
     vector<Command> menu() const{
         vector<Command> v;
+        auto& levels=picker==L"/child-thinking"?state.childEfforts:state.efforts;
+        if((picker==L"/thinking"||picker==L"/child-thinking")&&!levels.empty()){
+            for(auto& e:levels)v.push_back({e.c_str(),e==L"auto"?L"按委派或继承":e==L"off"?L"关闭推理":e==L"low"?L"轻量推理":
+                e==L"max"?L"最高强度":e==L"high"?L"深入推理":L"中等推理"});
+            return v;
+        }
+        if(picker==L"/child-thinking")return {{L"auto",L"按委派或继承"}};
+        if(picker==L"/child-model")v.push_back({L"auto",L"按委派或继承"});
+        if(picker==L"/child-model"||(picker==L"/model"&&!state.models.empty())){
+            for(auto& m:state.models)v.push_back({m.c_str(),m==L"deepseek-flash"?L"快速响应":
+                m==L"deepseek-v4-pro"?L"复杂任务":L"查看 /models"});
+            return v;
+        }
         if(picker==L"/thinking")return {
             {L"off",L"关闭推理"},{L"low",L"轻量推理"},
             {L"high",L"深入推理"},{L"max",L"最高强度"}};
@@ -398,9 +414,11 @@ struct View {
             if(cmd==L"/ui"&&!library.empty()){
                 draft={};back=0;changed();pickView();return;
             }
-            if(cmd==L"/model"||cmd==L"/thinking"){
+            if(cmd==L"/model"||cmd==L"/thinking"||cmd==L"/child-model"||cmd==L"/child-thinking"){
                 picker=cmd;
-                current=flat(wide(cmd==L"/model"?state.model:state.thinking));
+                current=flat(wide(cmd==L"/child-model"?state.childModel:cmd==L"/child-thinking"?state.childEffort:
+                                  cmd==L"/model"?state.model:state.thinking));
+                choice=0;
                 draft={};back=0;changed();
                 auto opts=menu();
                 for(int i=0;i<int(opts.size());++i)if(current==opts[i].id)choice=i;
@@ -543,7 +561,8 @@ struct View {
         }
         if((k==VK_RETURN||k==VK_TAB)&&!shift&&!ctrl&&!options.empty()){
             auto cmd=options[choice];
-            if(k==VK_RETURN&&waiting&&(W(cmd.id)==L"/model"||W(cmd.id)==L"/thinking"||W(cmd.id)==L"/ui")){
+            if(k==VK_RETURN&&waiting&&(W(cmd.id)==L"/model"||W(cmd.id)==L"/thinking"||W(cmd.id)==L"/ui"||
+                                      W(cmd.id)==L"/child-model"||W(cmd.id)==L"/child-thinking")){
                 draft.set(cmd.id);submit();return;
             }
             if(k==VK_TAB||cmd.argument||t!=cmd.id){
@@ -726,7 +745,10 @@ struct View {
             W id=cmd.id;
             if(!picker.empty()){
                 W label=id;
-                if(picker==L"/model"&&room<24&&offset+i<2)label=offset+i?L"Pro":L"Flash";
+                if(picker==L"/model"&&room<24){
+                    if(id==L"deepseek-flash")label=L"Flash";
+                    if(id==L"deepseek-v4-pro")label=L"Pro";
+                }
                 W marker=id==current?(room>=24?L"当前  ":L"✓ "):(room>=24?L"      ":L"  ");
                 W name=(sel?L"› ":L"  ")+marker+label;
                 f.rows[bar-popup+i]=(sel?selected:panel)+gap+(sel?mint:ink)+clip(name,room)
@@ -738,7 +760,8 @@ struct View {
                 +muted+clip(cmd.hint,w-margin-width(name));
         }
         if(!picker.empty()){
-            W title=picker==L"/model"?L"模型":L"推理";
+            W title=picker==L"/model"?L"模型":picker==L"/child-model"?L"子任务模型":
+                    picker==L"/child-thinking"?L"子任务推理":L"推理";
             title+=L"  "+to_wstring(choice+1)+L"/"+to_wstring(opts.size())+L"   当前 "+current;
             f.rows[edit]=panel+gap+mint+clip(title,room);
             f.rows.back()=gap+muted+clip(L"↑↓ 选择   Enter 应用   Esc 取消",room);

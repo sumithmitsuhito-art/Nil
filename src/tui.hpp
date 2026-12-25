@@ -24,6 +24,9 @@ struct TuiStatus {
     std::string cwd,model,thinking,status,footer;
     bool trusted=false;
     std::string prompt,session;
+    std::vector<std::wstring> models,efforts;
+    std::string childModel="auto",childEffort="auto";
+    std::vector<std::wstring> childEfforts;
 };
 
 class Tui {

@@ -71,6 +71,17 @@ int wmain(){
         action("cancel",a);
         requireSkill(action("wait",a).at("status")=="cancelled","cancel");
         requireSkill(action("wait",d).at("status")=="completed","dequeue");
+        c.childModel="small";c.childEffort="low";
+        c.models["small"].levels={"low"};
+        auto selected=agentCall(c,{{"action","spawn"},{"role","research"},{"task","read"},
+                       {"acceptance","ok"},{"model","other"},{"effort","max"}},false).at("agent");
+        requireSkill(selected.at("model")=="small"&&selected.at("effort")=="low","ignored user choice");
+        c.childEffort="max";
+        bool blocked=false;
+        try{spawn("research","read");}catch(...){blocked=true;}
+        requireSkill(blocked,"invalid effort accepted");
+        c.childModel=c.childEffort="auto";
+        requireSkill(action("wait",selected.at("agentId")).at("model")=="small","changed active choice");
         auto r=spawn("research","read");
         for(int n=0;n<200&&action("status",r).at("status")!="completed";++n)Sleep(5);
         c.session="other";

@@ -989,20 +989,29 @@ json skillTools(Context& c){
     }
     return tools;
 }
-string skillPrompt(Context& c){
+SkillText skillText(Context& c){
     if(c.safe||c.child) return {};
     Registry registry(c);
-    string prompt,directory;
+    SkillText text;
+    size_t directory=0;
     auto& active=c.state["activeSkills"];
     registry.overlay();
     for(auto& [id,row]:registry.index.at("entries").items()){
         if(!registry.visible(row)||row.value("disabled",false)||row.value("isUI",false)) continue;
         if(active.contains(id)){
-            if(active.at(id).at("revision")==row.at("revision")&&active.at(id).contains("instructions")) prompt+="\n"+active.at(id).value("instructions","");
-        }else if(row.at("priority")=="P1"&&directory.size()<4096)directory+=clipped("\nSkill "+id+" "+clipped(row.value("description",""),256),4096-directory.size());
+            if(active.at(id).at("revision")==row.at("revision")&&active.at(id).contains("instructions"))
+                text.instructions[id]="\nSkill "+id+"\n"+active.at(id).value("instructions","");
+        }
+        // A P1 catalogue entry stays stable when its instructions are loaded.
+        if(row.at("priority")=="P1"&&directory<4096){
+            auto& entry=text.instructions["#"+id];
+            entry=clipped("\nSkill "+id+" "+clipped(row.value("description",""),256),4096-directory);
+            directory+=entry.size();
+        }
     }
-    return prompt+directory;
+    return text;
 }
+string skillPrompt(Context& c){return skillText(c).full();}
 json skillCall(Context& c,const string& name,const json& args){
     requireSkill(!c.child,"child denied");
     if(name=="subagent") return agentCall(c,args,false);

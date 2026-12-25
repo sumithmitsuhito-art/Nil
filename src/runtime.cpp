@@ -276,6 +276,14 @@ bool cacheAlias(const Path& path,DWORD attrs){
 std::unique_ptr<ViewPeer> launchView(const fs::path& executable){
     return std::make_unique<PipeView>(executable);
 }
+string modelCache(){
+    auto file=data("cache/models.json");
+    return fs::exists(file)?load(file,262144):string();
+}
+void storeModelCache(const string& body){
+    require(body.size()<=262144,"模型清单过大");
+    publish(data("cache/models.json"),body);
+}
 void initData(){
     auto root=home()/"data";
     // Check each parent before resolving or creating anything below it.

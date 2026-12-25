@@ -63,6 +63,7 @@ Context context(fs::path root,string session,string project="project"){
 void exercise(Context& c,bool delegated){
     string id=delegated?"delegated":"direct",name=id+"_probe",dir,agent;
     int step=0;
+    bool fallback=false;
     auto answer=loop(c,"build "+id,[&](const json& body,Stream& stream){
         Reply r{stream,id+std::to_string(step)};
         auto action=[&](string op){r.call("skill",{{"action",op},{"id",id}});};
@@ -106,12 +107,27 @@ void exercise(Context& c,bool delegated){
         case 8:
             lastResult(body);
             requireSkill(offered(body,name),"new tool missing on next model turn");
+            if(delegated){
+                auto& add=body.at("messages").back();
+                requireSkill(add.at("role")=="system"&&add.at("content").back().at("tool").at("name")==name,
+                             "new tool must be referenced after the complete group: "+history.prefix.reason);
+                requireSkill(body.at("tools").back().at("defer_loading")==true,"missing deferred declaration");
+            }
             return r.call(name,json::object());
         case 9:
             requireSkill(lastResult(body).at("probe")==13,"tool result");
+            if(delegated)requireSkill(body.at("messages").dump().find("tool_addition")!=string::npos,"lost reference");
             return r.call("read",{{"path",dir+"probe.sh"}});
         case 10:
             lastResult(body,false);
+            if(delegated&&!fallback){
+                fallback=true;
+                --step;
+                throw UpdateRejected();
+            }
+            if(delegated)requireSkill(body.dump().find("defer_loading")==string::npos&&
+                       body.at("messages").dump().find("tool_addition")==string::npos&&offered(body,name),
+                       "fallback did not clear deferred declarations");
             return r.done();
         default:throw std::runtime_error("unexpected turn");
         }
@@ -193,6 +209,7 @@ int main(){
         requireSkill(fs::create_directory(root),"temp path collision");
         c=context(root,"one");
         exercise(c,false);
+        c.models[c.model].inHistory=true;c.models[c.model].addition=true;
         exercise(c,true);
         rejectUpdate(c);
         auto next=context(root,"two");

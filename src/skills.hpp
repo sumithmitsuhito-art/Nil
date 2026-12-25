@@ -4,6 +4,15 @@
 
 namespace nil {
 json skillCatalog(Context&);
+struct SkillText {
+    std::map<string,string> instructions;
+    string full()const{
+        string text;
+        for(auto& [id,part]:instructions)text+=part;
+        return text;
+    }
+};
+SkillText skillText(Context&);
 void installViews(Context&);
 json availableViews(Context&);
 std::string selectView(Context&,const std::string& id,const std::string& revision={},bool run=false);
