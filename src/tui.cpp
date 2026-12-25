@@ -1,4 +1,5 @@
 #include "tui.hpp"
+#include "ui_spec.hpp"
 #include <windows.h>
 #include <algorithm>
 #include <condition_variable>
@@ -167,12 +168,19 @@ constexpr Command commands[]={
     {L"/prompt",L"提示词"},{L"/pwd",L"工作目录"},{L"/rules",L"项目规则"},{L"/reload",L"重新加载"},
     {L"/retry",L"重试"},{L"/skills",L"管理 Skill"},{L"/skill",L"查看 Skill 提示词",true},
     {L"/agents",L"子任务"},{L"/jobs",L"后台命令"},{L"/terminal",L"终端列表"},{L"/diff",L"文件改动"},
+    {L"/ui",L"切换主界面 · F6 预览 · F12 应急视图"},
     {L"/quit",L"退出 Nil"}
 };
 
 #include "richtext.hpp"
 
-struct Frame{vector<W> rows;int x=0,y=0;};
+struct Frame{
+    vector<W> rows;
+    int x=0,y=0,historyEnd=0,statusStart=0,inputStart=0;
+    W background=bg;
+};
+#include "surface.hpp"
+#include "presenter.hpp"
 
 bool contains(const W& line,const W& q,bool prefix=false){
     if(q.empty())return true;
@@ -193,6 +201,88 @@ int wordRight(const W& t,int p){
 #include "skill_panel.hpp"
 struct View {
     SkillPanel skillsPanel;
+    Surface surface;
+    std::unique_ptr<Presenter> live,standby;
+    std::function<void(const string&,const string&)> onFailure;
+    vector<int> nativeKeys;
+    vector<Surface> library;
+    vector<StatusWidget> widgets;
+    bool showClock=false;
+    int preview=-1;
+    bool rescue=false;
+    string persisted;
+    void configure(const nlohmann::json& catalog,bool force){
+        vector<Surface> next;
+        int selectedIndex=-1;
+        for(auto& row:catalog.at("views")){
+            auto entry=Surface::parse(row);
+            if(entry.id==catalog.at("selected"))selectedIndex=int(next.size());
+            next.push_back(std::move(entry));
+        }
+        string version=selectedIndex<0?"":next[selectedIndex].id+"@"+next[selectedIndex].revision;
+        if(force||version!=persisted||standby){
+            surface=selectedIndex<0?Surface{}:next[selectedIndex];
+            persisted=version;rescue=false;
+            if(!surface.native)live.reset();
+            else if(standby&&standby->id==surface.id&&standby->revision==surface.revision)
+                live=std::move(standby);
+            else if(!live||live->id!=surface.id||live->revision!=surface.revision)
+                recover(L"原生界面未通过试绘 · F6 选择其他界面");
+            nativeKeys.clear();
+        }
+        standby.reset();
+        widgets.clear();showClock=false;
+        if(catalog.contains("widgets"))for(auto& widget:catalog.at("widgets")){
+            widgets.emplace_back(widget);
+            if(widgets.back().field=="clock")showClock=true;
+        }
+        library=std::move(next);
+        preview=-1;
+    }
+    void pickView(){
+        if(library.empty()){note=L"暂无已验收界面 · 请先检查 /permissions 或 /skills";return;}
+        preview=0;
+        for(int i=0;i<int(library.size());++i)if(library[i].id==surface.id)preview=i;
+    }
+    void recover(const W& reason){
+        if(live&&onFailure){
+            try{onFailure(live->id,live->revision);}
+            catch(...){log.add("error",L"无法保存应急状态，请使用 /ui reset\n");}
+        }
+        live.reset();standby.reset();nativeKeys.clear();
+        surface=Surface{};preview=-1;rescue=true;
+        note=reason;
+    }
+    bool viewKey(int k){
+        if(k==VK_F12){
+            recover(L"应急视图 · F6 重新选择   /ui reset 固定应急视图");
+            return true;
+        }
+        if(preview<0)return false;
+        int size=int(library.size());
+        if(k==VK_ESCAPE||k=='C')preview=-1;
+        else if(k==VK_LEFT||k==VK_UP)preview=(preview+size-1)%size;
+        else if(k==VK_RIGHT||k==VK_DOWN||k==VK_TAB||k==VK_F6)preview=(preview+1)%size;
+        else if(k==VK_RETURN){
+            auto next=library[preview];
+            preview=-1;
+            if(next.native){
+                note=L"原生程序需显式启动：/ui run "+wide(next.id);
+                return true;
+            }
+            if(waiting&&!running){
+                // A user-selected, revalidated ID and revision, never a command
+                // supplied by a layout. Leave the draft and viewport untouched.
+                answer=L"/ui "+wide(next.id)+L" "+wide(next.revision);
+                waiting=false;
+            }else{
+                live.reset();nativeKeys.clear();
+                surface=std::move(next);rescue=false;
+                note=L"本次临时切换 · 空闲时按 F6 确认保存";
+            }
+        }
+        return true;
+    }
     TuiStatus state;
     Log log;
     Draft draft,saved,stash;
@@ -305,6 +395,9 @@ struct View {
         auto& t=draft.text;
         if(waiting&&!modal&&t.size()&&t[0]=='/'){
             auto cmd=t.substr(0,t.find_last_not_of(L" ")+1);
+            if(cmd==L"/ui"&&!library.empty()){
+                draft={};back=0;changed();pickView();return;
+            }
             if(cmd==L"/model"||cmd==L"/thinking"){
                 picker=cmd;
                 current=flat(wide(cmd==L"/model"?state.model:state.thinking));
@@ -326,7 +419,7 @@ struct View {
         draft={};back=0;changed();
     }
     void paste(const W& s){
-        if(!picker.empty())return;
+        if(!picker.empty()||preview>=0)return;
         W w;
         wchar_t last=0;
         for(auto c:s){
@@ -350,11 +443,34 @@ struct View {
         if(!searching&&(draft.folded||w.find(L'\n')!=W::npos))closeList();
     }
     void key(int k,wchar_t c,bool ctrl=false,bool shift=false){
+        if(!hidden&&!modal&&k==VK_F12){
+            if(skillsPanel.active){skillsPanel.done=true;skillsPanel.request.clear();}
+            viewKey(k);
+            return;
+        }
         if(skillsPanel.active&&!(ctrl&&k=='V'||shift&&k==VK_INSERT)){
             skillsPanel.key(k,c,ctrl,shift);
             return;
         }
         auto& t=draft.text;auto& p=draft.pos;
+        if(!hidden&&!modal){
+            if(viewKey(k))return;
+            if(k==VK_F6&&picker.empty()&&!selecting()){pickView();return;}
+            if(k>=VK_F2&&k<=VK_F11&&!ctrl&&!shift&&picker.empty()&&!selecting()){
+                for(const auto& [code,action]:surface.keys)if(code==k){
+                    if(action=="tools")key('O',15,true);
+                    if(action=="thinking")key('T',20,true);
+                    if(action=="history")key('R',18,true);
+                    if(action=="pageUp")key(VK_PRIOR,0);
+                    if(action=="pageDown")key(VK_NEXT,0);
+                    if(action=="follow")log.anchor=-1;
+                    if(action=="commands"&&t.empty())paste(L"/");
+                    if(action=="lineBreak")key('J',10,true);
+                    if(action=="native"&&live&&nativeKeys.size()<32)nativeKeys.push_back(k-VK_F1+1);
+                    return;
+                }
+            }
+        }
         auto options=menu();
         note.clear();
         if(!picker.empty()){
@@ -427,7 +543,7 @@ struct View {
         }
         if((k==VK_RETURN||k==VK_TAB)&&!shift&&!ctrl&&!options.empty()){
             auto cmd=options[choice];
-            if(k==VK_RETURN&&waiting&&(W(cmd.id)==L"/model"||W(cmd.id)==L"/thinking")){
+            if(k==VK_RETURN&&waiting&&(W(cmd.id)==L"/model"||W(cmd.id)==L"/thinking"||W(cmd.id)==L"/ui")){
                 draft.set(cmd.id);submit();return;
             }
             if(k==VK_TAB||cmd.argument||t!=cmd.id){
@@ -512,8 +628,7 @@ struct View {
         if(pasting){pasted+=c;return;}
         key(e.wVirtualKeyCode,c,ctrl,shift);
     }
-    Frame draw(int w,int h){
-        if(skillsPanel.active)return skillsPanel.draw(w,h);
+    Frame drawBody(int w,int h,const Surface& skin){
         Frame f;
         f.rows.resize(h);
         if(w<12||h<4){f.rows[0]=mint+clip(L" Nil · 请放大窗口",w);return f;}
@@ -529,14 +644,15 @@ struct View {
         activity=clip(activity,max(4,w/3));
         W right=activity;
         if(w>=44)right=clip(model,w/3)+(w>=62&&!level.empty()?L" · "+clip(level,8):L"")+L"    "+right;
-        int space=w-2*margin-3-width(right);
+        auto title=clip(skin.title,min(16,max(3,w/4)));
+        int space=w-2*margin-width(title)-width(right);
         if(space>=9){
             if(width(path)>space-5)path=L"…"+path.substr(path.find_last_of(L"\\/")+1);
             path=L"   "+clip(path,space-5);
         }else path.clear();
-        f.rows[0]=panel+gap+mint+bold+L"Nil\x1b[22m"+ink+path+
+        f.rows[0]=panel+gap+mint+bold+title+L"\x1b[22m"+ink+path+
             W(max(0,space-width(path)),' ')+ (running?gold:mint)+right;
-        W prompt=flat(wide(state.prompt));
+        W prompt=skin.prompt;
         if(prompt.empty()||prompt==L"nil> "||modal)prompt=hidden?L"密钥  ":L"› ";
         if(searching)prompt=L"历史 › ";
         prompt=clip(prompt,w/3);
@@ -558,10 +674,21 @@ struct View {
         auto rows=wrap(input,cols,true);
         int cursor=locate(rows,pos);
         int count=min(max(1,h/3),int(rows.size()));
+        if(skin.inputRows)count=min(count,skin.inputRows);
         int start=max(0,cursor-count+1);
         int edit=h-1-count;
         W remaining=flat(wide(state.footer));
         int room=w-margin;
+        if(!modal&&!hidden&&!widgets.empty()&&!rescue&&h>=8){
+            W extra;
+            for(auto& widget:widgets){
+                W label=widget.format(state,running,queue.size());
+                if(width(extra)+width(label)>room-5){extra+=L"…";break;}
+                if(!extra.empty())extra+=L" · ";
+                extra+=label;
+            }
+            remaining=extra+(remaining.empty()?L"":L" · "+remaining);
+        }
         W info=footerRow(remaining,room,h<10);
         W rest=h>=10?footerRow(remaining,room,true):L"";
         int bar=picker.empty()?edit-(h>=7)-!rest.empty():edit;
@@ -570,15 +697,17 @@ struct View {
         int popup=min({total,5,max(0,bar-2)});
         if(!popup&&total&&bar>1)popup=1;
         log.page=bar-popup-1;
+        f.historyEnd=bar-popup;f.statusStart=bar;f.inputStart=edit;
+        skin.style(log);
         log.invalidateTail();log.layout(w);
         int end=max(0,int(log.cache.size())-log.page);
         int top=log.anchor<0?end:min(log.anchor,end);
         for(int n=0;n<log.page&&top+n<int(log.cache.size());++n)f.rows[1+n]=log.cache[top+n];
-        if(!end&&log.page>=9+int(log.cache.size())&&!modal&&!running&&!selecting()){
+        if(!end&&log.page>=5+int(skin.welcome.size()+log.cache.size())&&!skin.welcome.empty()&&!modal&&!running&&!selecting()){
             int y=3+int(log.cache.size());
             f.rows[y]=gap+mint+clip(L"从这里开始",w-margin);
             int i=0;
-            for(auto s:{L"/sessions    查找最近会话",L"@            引用项目路径",L"Ctrl+R       搜索输入历史",L"/help        查看命令和快捷键"})
+            for(auto& s:skin.welcome)
                 f.rows[y+2+i++]=gap+muted+clip(s,w-margin);
         }
         int offset=max(0,choice-popup+1);
@@ -634,7 +763,7 @@ struct View {
         f.y=edit+cursor-start;f.x=margin+width(prompt)+width(input.substr(rows[cursor].begin,pos-rows[cursor].begin));
         W help=modal?L"Enter 确认   Esc 取消":running?L"Esc 中断   Enter 排队   Ctrl+J 换行":
             !opts.empty()?L"↑↓ 选择   Tab 补全   Esc 关闭   "+to_wstring(choice+1)+L"/"+to_wstring(opts.size()):
-            L"Enter 发送   Ctrl+J 换行   Ctrl+R 历史   PgUp/PgDn 翻页   Ctrl+D 退出";
+            L"Enter 发送   Ctrl+J 换行   Ctrl+R 历史   F6 界面   F12 应急   Ctrl+D 退出";
         if(draft.lines)help=W(L"Ctrl+P ")+(draft.folded?L"展开":L"折叠")+L"   "+help;
         if(selecting()){
             flags.clear();
@@ -643,6 +772,49 @@ struct View {
         }
         f.rows.back()=gap+(note.empty()?muted:gold)+clip(note.empty()?flags+help:note,w-margin);
         return f;
+    }
+    Frame draw(int w,int h){
+        if(live&&(skillsPanel.active||modal||hidden||!picker.empty()||authPrefix(draft.text)||preview>=0))
+            live->refresh=true;
+        if(skillsPanel.active&&skillsPanel.inspectLayout){
+            View sample;
+            sample.surface=skillsPanel.sample;
+            sample.widgets=sample.surface.sampleWidgets;
+            sample.state={"D:\\Projects\\Example","deepseek-flash","high","","1,024 tokens",true,"","demo"};
+            sample.draft.set(L"下一步…");
+            sample.log.add("user",L"检查工作目录");
+            sample.log.add("tool_start",L"→ read  hello.cpp");
+            sample.log.add("tool_ok",L"✓ read  3 ms");
+            sample.log.add("assistant",L"示例结果\n```cpp\nint main() { return 0; }\n```");
+            auto frame=sample.draw(w,h);
+            frame.rows[frame.y==h-1?0:h-1]=selected+mint+clip(L"  草稿预览 · 示例数据 · 未运行外部程序    Esc 返回",w);
+            return frame;
+        }
+        if(skillsPanel.active)return skillsPanel.draw(w,h);
+        // A layout cannot reorder, recolor or replace trust / credential prompts.
+        if(modal||hidden||!picker.empty()||authPrefix(draft.text)){
+            return drawBody(w,h,Surface{});
+        }
+        const auto& skin=preview>=0?library[preview]:surface;
+        int side=w>=skin.threshold&&h>=10?skin.side:0;
+        auto body=drawBody(w-side,h,skin);
+        auto frame=skin.compose(std::move(body),w-side,side,state,running,queue.size());
+        if(preview>=0&&h>=4){
+            int y=frame.y==h-1?0:h-1;
+            W heading=L"  "+to_wstring(preview+1)+L"/"+to_wstring(library.size())+L" "+wide(skin.id);
+            W controls=skin.native?L"  仅预览布局 · /ui run "+wide(skin.id):
+                running?L"  ←→  Enter 临时使用  Esc 返回":L"  ←→  Enter 保存  Esc 返回";
+            W desc=L"  "+skin.name;
+            frame.rows[y]=selected+mint+bold+clip(heading+controls+desc,w);
+        }else if(live&&!selecting()&&menu().empty()){
+            try{live->render(frame,skin,w,state,running,nativeKeys);}
+            catch(...){
+                recover(L"界面程序已停止 · F6 选择其他界面");
+                log.add("error",L"外部界面异常、超时或退出，已恢复应急视图。任务和输入保留。\n");
+                return drawBody(w,h,surface);
+            }
+        }else if(live)live->refresh=true;
+        return frame;
     }
 };
 W at(int y,int x){
@@ -683,11 +855,13 @@ struct Terminal {
         auto r=info.srWindow;
         int w=max(1,r.Right-r.Left),h=max(1,1+r.Bottom-r.Top);
         bool resize=w!=cols||h!=int(last.rows.size());
-        if(!dirty&&!resize)return true;
+        if(!dirty&&!resize&&(!view.live||GetTickCount64()-view.live->lastRequest<2000||
+           view.skillsPanel.active||view.modal||view.hidden||view.preview>=0||view.selecting()||
+           !view.picker.empty()||authPrefix(view.draft.text)||!view.menu().empty()))return true;
         auto f=view.draw(w,h);
         W diff;
-        for(int i=0;i<h;++i)if(resize||last.rows[i]!=f.rows[i])
-            diff+=at(i,0)+reset+bg+f.rows[i]+L"\x1b[K";
+        for(int i=0;i<h;++i)if(resize||last.background!=f.background||last.rows[i]!=f.rows[i])
+            diff+=at(i,0)+reset+f.background+f.rows[i]+L"\x1b[K";
         bool changed=!diff.empty()||last.x!=f.x||last.y!=f.y;
         last=std::move(f);cols=w;
         return !changed||send(L"\x1b[?25l"+diff+reset+at(last.y,last.x)+L"\x1b[?25h");
@@ -700,6 +874,11 @@ struct Tui::Impl:screen::View {
     std::mutex mu;
     std::condition_variable ready;
     bool stop=false,dirty=true;
+    HANDLE wake=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+    void repaint(){
+        dirty=true;
+        if(wake)SetEvent(wake);
+    }
     std::thread worker;
     explicit Impl(std::function<void()> fn){
         cancel=std::move(fn);
@@ -709,18 +888,23 @@ struct Tui::Impl:screen::View {
         });
     }
     ~Impl(){
-        {std::lock_guard lock(mu);stop=true;}
+        {std::lock_guard lock(mu);stop=true;repaint();ready.notify_all();}
         if(worker.joinable())worker.join();
+        if(wake)CloseHandle(wake);
     }
     void loop(){
-        ULONGLONG tick=0,retry=0;
+        ULONGLONG tick=0,retry=0,minute=0;
+        HANDLE events[]={term.in,wake};
+        DWORD delay=0;
         while(true){
-            DWORD event=WaitForSingleObject(term.in,12);
+            DWORD event=wake?WaitForMultipleObjects(2,events,FALSE,delay):WaitForSingleObject(term.in,12);
             std::unique_lock lock(mu);
             if(stop||quit||event==WAIT_FAILED)break;
             if(pause){
                 ready.notify_one();
-                ready.wait_for(lock,std::chrono::milliseconds(16));
+                ready.wait(lock,[&]{return !pause||stop;});
+                if(stop)break;
+                delay=0;
                 continue;
             }
             if(event==WAIT_OBJECT_0){
@@ -732,7 +916,7 @@ struct Tui::Impl:screen::View {
                     auto& mouse=record.Event.MouseEvent;
                     if(record.EventType==MOUSE_EVENT&&mouse.dwEventFlags==MOUSE_WHEELED){
                         bool up=short(HIWORD(mouse.dwButtonState))>0;
-                        if(skillsPanel.active||!picker.empty()||selecting())key(up?VK_UP:VK_DOWN,0);
+                        if(skillsPanel.active||!picker.empty()||selecting()||preview>=0)key(up?VK_UP:VK_DOWN,0);
                         else log.scroll(up?-3:3);
                         dirty=true;
                     }else if(record.EventType==KEY_EVENT){
@@ -747,7 +931,10 @@ struct Tui::Impl:screen::View {
                 }
             }
             auto now=GetTickCount64();
-            if(!burst.empty()&&now-burstTime>=16){flushBurst();dirty=true;}
+            // Echo a single printable keystroke immediately. Keep grouping CRs,
+            // surrogate pairs and paste bursts until input is briefly quiet.
+            bool simple=burst.size()==1&&burst[0]>=32&&!(burst[0]>=0xd800&&burst[0]<=0xdfff);
+            if(simple||(!burst.empty()&&now-burstTime>=16)){flushBurst();dirty=true;}
             // Index construction runs in the background and may trail the first keystroke.
             if(mention>=0&&matches.empty()&&now>=retry){
                 retry=now+500;refresh();
@@ -758,6 +945,20 @@ struct Tui::Impl:screen::View {
                 marker.clear();dirty=true;
             }
             if(!waiting||skillsPanel.done)ready.notify_one();
+            // Quiet declarative screens wait for user input or a producer event.
+            delay=INFINITE;
+            if(!burst.empty())delay=16;
+            if(!pasting&&!marker.empty())delay=std::min<DWORD>(delay,46);
+            if(mention>=0&&matches.empty())delay=std::min<DWORD>(delay,500);
+            if(running)delay=std::min<DWORD>(delay,DWORD(200-now%200));
+            if(live)delay=std::min<DWORD>(delay,2000);
+            if(showClock||std::find(surface.fields.begin(),surface.fields.end(),"clock")!=surface.fields.end()){
+                FILETIME file;GetSystemTimeAsFileTime(&file);
+                auto millis=((ULONGLONG(file.dwHighDateTime)<<32)|file.dwLowDateTime)/10000;
+                auto current=millis/60000;
+                if(current!=minute){minute=current;dirty=true;}
+                delay=std::min<DWORD>(delay,DWORD(60001-millis%60000));
+            }
             if(!term.paint(*this,dirty||running&&now/200!=tick))break;
             tick=now/200;dirty=false;
         }
@@ -766,6 +967,36 @@ struct Tui::Impl:screen::View {
 Tui::Tui(std::function<void()> fn):p(std::make_unique<Impl>(std::move(fn))){}
 Tui::~Tui()=default;
 bool Tui::active()const{return p->term.active;}
+void Tui::trial(const nlohmann::json& config){
+    screen::View candidate;
+    candidate.surface=screen::Surface::parse({{"id","preview"},{"revision","0"},{"ui",config}});
+    candidate.widgets=candidate.surface.sampleWidgets;
+    candidate.draft.set(L"中文试绘\ntext");
+    for(const auto& [w,h]:{std::pair<int,int>{18,5},{80,24},{146,40}}){
+        auto f=candidate.draw(w,h);
+        ui::check(int(f.rows.size())==h&&f.x>=0&&f.x<w&&f.y>=0&&f.y<h,"首帧试绘失败");
+    }
+}
+void Tui::views(const nlohmann::json& catalog,bool reset){
+    std::lock_guard lock(p->mu);
+    p->configure(catalog,reset);
+    p->repaint();
+}
+void Tui::prepare(std::unique_ptr<ViewPeer> peer,const nlohmann::json& manifest){
+    // Preflight a synthetic frame outside the input lock, before committing
+    // the new revision. Never use the live draft for a trial.
+    screen::View trial;
+    trial.surface=screen::Surface::parse(manifest);
+    auto worker=std::make_unique<screen::Presenter>(std::move(peer),trial.surface);
+    auto f=trial.draw(80,24);
+    worker->render(f,trial.surface,80,trial.state,false,trial.nativeKeys,true);
+    std::lock_guard lock(p->mu);
+    p->standby=std::move(worker);
+}
+void Tui::onViewFailure(std::function<void(const std::string&,const std::string&)> fn){
+    std::lock_guard lock(p->mu);
+    p->onFailure=std::move(fn);
+}
 void Tui::sources(Paths paths,std::vector<std::string> history,Remember remember){
     std::lock_guard lock(p->mu);
     p->paths=std::move(paths);p->remember=std::move(remember);
@@ -773,44 +1004,45 @@ void Tui::sources(Paths paths,std::vector<std::string> history,Remember remember
         p->history.push_back(screen::wide(line));
     if(p->history.size()>200)p->history.erase(p->history.begin(),p->history.end()-200);
     if(p->picker.empty())p->refresh();
-    p->dirty=true;
+    p->repaint();
 }
 void Tui::update(const TuiStatus& state){
-    std::lock_guard lock(p->mu);p->state=state;p->dirty=true;
+    std::lock_guard lock(p->mu);p->state=state;p->repaint();
 }
 void Tui::busy(bool running){
     std::lock_guard lock(p->mu);
-    p->running=running;p->started=GetTickCount64();p->dirty=true;
+    p->running=running;p->started=GetTickCount64();p->repaint();
 }
 void Tui::write(const std::string& text,const std::string& role){
     auto w=screen::wide(text);
     std::lock_guard lock(p->mu);
-    p->log.add(role,w);p->dirty=true;
+    p->log.add(role,w);p->repaint();
 }
 bool Tui::skills(const nlohmann::json& catalog,std::string& command,const std::string& feedback){
     std::unique_lock lock(p->mu);
     if(!active()||p->quit)return false;
     auto& ui=p->skillsPanel;
     ui.open(catalog,feedback);
-    p->running=false;p->dirty=true;p->waiting=true;
+    p->running=false;p->repaint();p->waiting=true;
     p->ready.wait(lock,[&]{return ui.done||p->quit;});
     command=std::move(ui.request);
-    if(command.empty()||p->quit){ui={};p->dirty=true;return false;}
+    if(command.empty()||p->quit){ui={};p->repaint();return false;}
     return true;
 }
 bool Tui::read(std::string& line,bool hidden,bool modal){
     std::unique_lock lock(p->mu);
     if(!active()||p->quit)return false;
-    p->pause=false;p->running=false;p->waiting=true;p->dirty=true;
+    p->pause=false;p->running=false;p->waiting=true;p->repaint();p->ready.notify_all();
     p->modal=modal||hidden;p->hidden=hidden;p->note.clear();
     if(p->modal){
+        p->preview=-1;
         p->closeList();
         p->saved=std::move(p->draft);p->draft={};p->log.anchor=-1;
     }else if(!p->queue.empty()){
         p->receive(std::move(p->queue.front()));p->queue.pop_front();
     }
     p->ready.wait(lock,[&]{return !p->waiting||p->quit;});
-    if(p->modal){p->draft=std::move(p->saved);p->modal=p->hidden=false;p->dirty=true;}
+    if(p->modal){p->draft=std::move(p->saved);p->modal=p->hidden=false;p->repaint();}
     if(p->quit)return false;
     line=screen::utf(p->answer);p->answer.clear();
     return true;

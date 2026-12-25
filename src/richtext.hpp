@@ -180,6 +180,8 @@ struct Log {
     int cols=0,anchor=-1,page=1;
     size_t cached=0,units=0,turn=0;
     bool thinking=true,details=true;
+    bool compact=false;
+    W userLabel=L"你",assistantLabel=L"Nil",toolLabel=L"工具";
     void toggle(bool& visible){
         visible=!visible;
         cols=0;
@@ -238,10 +240,11 @@ struct Log {
         if(detail&&!details)return;
         W indent(pad,' ');
         if(l.first&&!status){
-            if(!cache.empty()&&!detail&&role!="usage")cache.emplace_back();
-            W label=role=="user"?sky+L"你":role=="assistant"?mint+L"Nil":
+            if(!compact&&!cache.empty()&&!detail&&role!="usage")cache.emplace_back();
+            int labelRoom=max(1,cols-pad-1);
+            W label=role=="user"?sky+clip(userLabel,labelRoom):role=="assistant"?mint+clip(assistantLabel,labelRoom):
                 thought?muted+(thinking?L"思考":L"思考 · 已折叠"):
-                role=="tool"||role=="tool_start"?gold+L"工具":
+                role=="tool"||role=="tool_start"?gold+clip(toolLabel,cols>=30?max(1,labelRoom-20):labelRoom):
                 detail?muted+(role=="tool_input"?L"参数":L"结果"):
                 role=="usage"?sky+L"本次用量":role=="error"?red+L"错误":muted+L"系统";
             W hint=thought?L"Ctrl+T":role=="tool_start"?L"Ctrl+O":L"";

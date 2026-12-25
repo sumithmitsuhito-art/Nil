@@ -44,7 +44,7 @@ ctest --test-dir build -C Release --output-on-failure
 | 主子任务与 Skill | `agents`、`skills`、`skill_loop` | 冲突、禁用、预算、版本失败回退，下一轮与新会话复用 |
 | 界面与检索 | `tui`、`workflow`、`richtext` | 实际控制台中文输入、滚动、粘贴、退出与窗口变化 |
 
-这些是 v0.6.0 的 11 个注册用例。`tests/runtime_test.cpp` 仍为单独运行的历史测试，不包含在 11 项内。模型回放只验证协议与本地逻辑，不能说明远端响应质量或实际费用。
+v0.7 默认注册 12 项。配置时追加 `-DNIL_UI_EXAMPLE=ON` 并重新构建，启用第 13 项 `console_ui`。在 build 目录运行 `.\Release\nil_console_test.exe (Resolve-Path .\Release\nil.exe).Path --bench` 可测量伪终端回显。历史测试 `runtime_test.cpp` 单独运行。模型回放只验证协议与本地逻辑，不能说明远端响应质量或实际费用。
 
 ### 手动回归
 

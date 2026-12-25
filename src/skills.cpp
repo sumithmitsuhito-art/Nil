@@ -1,4 +1,6 @@
 #include "skills.hpp"
+#include "ui_spec.hpp"
+#include "ui_seeds.hpp"
 #include <windows.h>
 #include <fstream>
 #include <set>
@@ -119,10 +121,14 @@ json manifest(const Path& dir,const string& id){
         resource(dir,p.at("file"));
     }
     if(m.contains("ui")){
-        for(string key:{"prompt","greeting"}){
-            string value=m.at("ui").at(key);
-            requireSkill(!value.empty()&&value.size()<256&&value.find_first_of("\x1b\r\n")==string::npos,"invalid ui");
+        ui::validate(m.at("ui"));
+        if(m["ui"].contains("entry")){
+            auto exe=resource(dir,m["ui"]["entry"].get<string>());
+            requireSkill(exe.extension()==".exe","界面入口必须是候选目录中的 .exe");
         }
+        requireSkill(m.value("tools",json::array()).empty()&&m.value("prompts",json::array()).empty(),
+                     "主界面不能同时提供模型工具或提示词");
+        m.erase("instructions");
     }else m["instructions"]=md;
     m.erase("revision");
     m.dump();
@@ -177,6 +183,7 @@ struct Registry {
     Path data,file;
     json index;
     string project;
+    const ui::Seed* seed=nullptr;
     HANDLE handle=INVALID_HANDLE_VALUE;
     Registry(Context& ctx):c(ctx),data(c.root/"data"),file(data/"skills/index.json"),
         project(c.state.value("project",c.cwd.u8string())){
@@ -209,6 +216,50 @@ struct Registry {
         string scope=row.at("scope");
         return scope=="global"||scope==project;
     }
+    string selected() const {
+        if(index.contains("projectUIs")&&index["projectUIs"].contains(project))
+            return index["projectUIs"].at(project);
+        auto id=index.value("ui","nil-default");
+        auto& rows=index.at("entries");
+        if(rows.contains(id)&&rows.at(id).value("scope","global")!="global"&&
+           rows.at(id).value("scope","")!=project)return "nil-default";
+        return id;
+    }
+    void choose(const string& id){
+        auto old=selected();
+        auto& entries=index.at("entries");
+        if(old!=id){
+            index["previousUI"][project]=old;
+            // Only the selected UI is pinned by selection, independent of
+            // the usage counters for regular skills.
+            if(entries.contains(old)&&entries.at(old).value("isUI",false)){
+                auto& previous=entries[old];
+                previous.erase("pin");
+                previous["priority"]="P1";
+            }
+        }
+        if(entries.contains(id)&&entries.at(id).value("scope","global")!="global")
+            index["projectUIs"][project]=id;
+        else{
+            index["ui"]=id;
+            if(index.contains("projectUIs"))index["projectUIs"].erase(project);
+        }
+    }
+    void setView(const string& id,const json& m){
+        if(c.checkUi)c.checkUi(m.at("ui"));
+        if(m.at("ui").contains("entry")){
+            if(!c.prepareUi)return; // Plain mode, headless run or safe recovery.
+            auto rev=m.at("revision").get<string>();
+            auto& row=index.at("entries").at(id);
+            requireSkill(row.value("nativeRevision","")==rev&&row.contains("checksums")&&row.at("checksums").contains(rev),
+                         "界面程序需要用户通过 /ui run "+id+" 授权此版本");
+            auto exe=resource(version(id,rev),m.at("ui").at("entry").get<string>());
+            c.prepareUi(exe,m);
+        }
+        c.state["ui"]=m.at("ui");
+        c.state["uiId"]=id;
+        c.state["uiRev"]=m.at("revision");
+    }
     json checked(const string& id,const json& row){
         string rev=row.at("revision");
         auto path=version(id,rev);
@@ -227,8 +278,16 @@ struct Registry {
             for(auto& [other,active]:c.state["activeSkills"].items())
                 if(other!=id) for(auto& prev:active.value("tools",json::array()))
                     requireSkill(prev.at("name")!=t.at("name"),"name in use");
+        if(m.contains("ui")){
+            if(m.at("ui").value("role","main")=="widget"){
+                c.state["widgets"][id]=m;
+                return;
+            }
+            if(selected()==id)setView(id,m);
+            c.state["activeSkills"].erase(id);
+            return;
+        }
         c.state["activeSkills"][id]=m;
-        if(index.at("ui")==id&&m.contains("ui")) c.state["ui"]=m.at("ui");
     }
     void session(const string& use={});
     void overlay(){
@@ -254,12 +313,35 @@ void Registry::startup(bool refresh){
     if(!refresh)automatic=json::object();
     int bytes=0;
     auto start=GetTickCount64();
+    const auto current=selected();
     for(bool pinned:{true,false})for(auto& [id,row]:index.at("entries").items()){
         if(!visible(row)||row.contains("pin")!=pinned)continue;
+        if((row.value("isUI",false)&&!row.value("isWidget",false))||current==id){
+            if(id==current&&!row.value("disabled",false)&&!refresh){
+                try{
+                    auto spec=checked(id,row);
+                    setView(id,spec);
+                }catch(const std::exception& e){
+                    if(row.value("nativeView",false)&&row.value("nativeRevision","")==row.at("revision")){
+                        try{forgetViewApproval(c.root,id,row.at("revision"));}catch(...){}
+                    }
+                    if(c.emit)c.emit(id+" 启动失败，使用应急视图。/ui reset 可重置。"+e.what()+"\n");
+                }
+            }
+            continue;
+        }
         if(row.value("disabled",false)||row.at("priority")!="P0"){
             if(automatic.contains(id)){
                 automatic.erase(id);active.erase(id);
+                c.state["widgets"].erase(id);
                 if(index.at("ui")==id)c.state.erase("ui");
+            }
+            continue;
+        }
+        if(row.value("isWidget",false)){
+            if(!automatic.contains(id)&&!c.state["manualSkills"].contains(id)){
+                try{load(id,row);automatic[id]=true;}
+                catch(const std::exception& e){if(c.emit)c.emit(id+" "+e.what()+"\n");}
             }
             continue;
         }
@@ -298,7 +380,7 @@ void Registry::session(const string& use){
             opened=changed=true;
         }
         for(auto& [id,row]:rows.items()){
-            if(row.at("scope")!=scope||row.value("disabled",false))continue;
+            if(row.at("scope")!=scope||row.value("disabled",false)||row.value("isUI",false))continue;
             if(fresh){
                 auto& hits=row["hits"];
                 if(hits.is_null())hits=json::array();
@@ -336,12 +418,12 @@ void Registry::session(const string& use){
 json Registry::catalog(bool user,const string& query){
     json result={{"ok",true},{"skills",json::object()}};
     if(user){
-        result["ui"]=index.at("ui");
+        result["ui"]=c.state.value("uiId","nil-rescue");
         for(string key:{"create","update","persist","grading"})result["settings"][key]=index.value(key,true);
     }
     auto& results=result["skills"];
     auto add=[&](const string& id,json row){
-        if(!visible(row)||(!user&&row.value("disabled",false)))return;
+        if(!visible(row)||(!user&&(row.value("disabled",false)||row.value("isUI",false))))return;
         if((id+" "+row.value("description","")).find(query)==string::npos)return;
         for(string key:{"checksums","hits"})row.erase(key);
         if(!user){row.erase("history");row.erase("source");}
@@ -351,6 +433,14 @@ json Registry::catalog(bool user,const string& query){
         row["reason"]=row.at("disabled")==true?"已禁用":row.contains("pin")?"手动固定":
             row.at("locked")==true?"已锁定":!index.value("grading",true)?"自动分级关闭":row.value("reason","默认 P1");
         row["loaded"]=c.state["activeSkills"].contains(id);
+        if(row.value("isWidget",false)){
+            row["loaded"]=c.state["widgets"].contains(id);
+        }else if(row.value("isUI",false)){
+            row["selected"]=c.state.value("uiId","")==id;
+            row["loaded"]=row["selected"];
+            row["reason"]=row["selected"]==true?"当前主界面":"F6 预览，/ui 选择";
+            row["priority"]=row["selected"]==true?"P0":"P1";
+        }
         results[id]=std::move(row);
     };
     for(auto& [id,row]:index.at("entries").items())if(visible(row))add(id,row);
@@ -407,10 +497,10 @@ json Registry::action(json args,bool user){
     }
     validName(id);
     lock();
-    if(id=="nil-default"&&op=="ui"&&arg=="select"){
-        index["ui"]=id;
+    if(op=="ui"&&user&&id=="nil-rescue"&&arg=="select"){
+        choose(id);
         persist();
-        c.state["ui"]={{"prompt","nil> "},{"greeting","Nil  /help"}};
+        c.state.erase("ui");c.state.erase("uiRev");c.state.erase("uiId");
         return {{"ok",true}};
     }
     auto& entries=index.at("entries");
@@ -418,6 +508,12 @@ json Registry::action(json args,bool user){
     auto row=entries.value(id,json{{"scope",project},{"priority","P1"},{"revision",""},{"history",json::array()}});
     if(!user) requireSkill(!row.value("disabled",false),"disabled");
     string rev=row.at("revision");
+    if(!user&&row.value("isUI",false)&&row.value("nativeView",false)&&op!="inspect")
+        throw std::runtime_error("可执行主界面只能由用户管理");
+    if(seed){
+        if(!rev.empty()&&op=="create")return {{"ok",true},{"exists",true}};
+        row["scope"]="global";
+    }
     auto repo=data/"skills"/id;
     auto draft=data/"drafts"/id;
     json out={{"ok",true},{"id",id}};
@@ -429,7 +525,7 @@ json Registry::action(json args,bool user){
         requireSkill(op!="create"||rev.empty(),"id exists");
         if(index["removed"].contains(id)&&rev.empty())
             requireSkill(user&&!source.empty()&&visible(index.at("removed").at(id)),"removed id: user must import");
-        requireSkill(id!="nil-default"||!rev.empty(),"reserved default UI");
+        requireSkill(seed||((id!="nil-default"&&id!="nil-focus"&&id!="nil-rescue")||!rev.empty()),"reserved UI id");
         requireSkill(user||!rev.empty()||index.value("create",true),"automatic creation disabled");
         requireSkill(!drafts.contains(id),"pending draft, inspect first");
         fs::create_directories(repo);
@@ -463,6 +559,10 @@ json Registry::action(json args,bool user){
                 persist();
             }
         }
+        else if(seed){
+            save(draft/"SKILL.md",seed->instructions);
+            save(draft/"skill.json",seed->manifest);
+        }
         else if(!rev.empty()){
             auto& history=row.at("history");
             if(!arg.empty())requireSkill(std::find(history.begin(),history.end(),arg)!=history.end(),"unknown revision");
@@ -471,8 +571,20 @@ json Registry::action(json args,bool user){
         }
         else{
             save(draft/"SKILL.md","# "+id+"\n\n"+args.value("description","Describe usage here.")+"\n");
-            if(arg=="ui") save(draft/"skill.json",json{{"id",id},{"schemaVersion",1},
-                {"ui",{{"prompt",id+"> "},{"greeting",id}}}}.dump(2));
+            if(arg=="ui"){
+                auto sample=json::parse(ui::seeds[0].manifest);
+                sample["id"]=id;sample["description"]=id;
+                sample["ui"]["title"]=clipped(id,48);
+                sample["ui"]["prompt"]=id+"> ";
+                sample["ui"]["greeting"]=id;
+                save(draft/"skill.json",sample.dump(2));
+            }
+            if(arg=="widget"){
+                json widget={{"apiVersion",1},{"role","widget"},{"slot","status"},
+                             {"title","时间"},{"field","clock"}};
+                save(draft/"skill.json",json{{"schemaVersion",1},{"id",id},
+                      {"description",id},{"ui",widget}}.dump(2));
+            }
             if(arg=="prompt"){
                 save(draft/"prompt.md","Review {{args}}\n");
                 save(draft/"skill.json",json{{"id",id},{"schemaVersion",1},
@@ -523,6 +635,11 @@ json Registry::action(json args,bool user){
         auto prompt=draft/"prompt.md";
         if(op=="write"){
             auto input=json::parse(arg);
+            if(input.contains("ui")){
+                requireSkill(m.contains("ui"),"请先创建 ui 草稿");
+                ui::validate(input.at("ui"));
+                m["ui"]=input.at("ui");
+            }
             if(input.contains("description"))m["description"]=input.at("description").get<string>();
             if(input.contains("instructions")){
                 requireSkill(!text.compare(0,2,"# "),"edit front matter directly in draft");
@@ -533,6 +650,7 @@ json Registry::action(json args,bool user){
         }else{
             out["description"]=m.value("description",id);
             out["instructions"]=text.substr(text.find('\n')+1);
+            if(m.contains("ui"))out["ui"]=m.at("ui");
             if(fs::exists(prompt))out["prompt"]=readText(prompt);
         }
         return out;
@@ -545,6 +663,7 @@ json Registry::action(json args,bool user){
         requireSkill(!busyPath(c,draft),"agent writing draft");
         auto before=scan(draft,{},false,true);
         auto m=manifest(draft,id);
+        if(m.contains("ui")&&c.checkUi)c.checkUi(m.at("ui"));
         out["manifest"]=m;
         if(op=="validate") return out;
         if(op=="diff"){
@@ -564,7 +683,22 @@ json Registry::action(json args,bool user){
         requireSkill(!index["removed"].contains(id),"removed id: user must import");
         requireSkill(user||(!row.value("locked",false)&&(rev.empty()?index.value("create",true):index.value("update",true))),"draft only");
         temporary=!user&&!index.value("persist",true);
-        if(index.at("ui")==id)requireSkill(m.contains("ui"),"active UI required");
+        if(selected()==id||row.value("isUI",false))requireSkill(m.contains("ui"),"active UI required");
+        if(m.contains("ui")){
+            bool widget=m.at("ui").value("role","main")=="widget";
+            requireSkill(rev.empty()||row.value("isWidget",false)==widget,"请为另一种界面角色创建新的 Skill");
+            requireSkill(!temporary,"临时界面请由用户明确应用");
+            bool native=m.at("ui").contains("entry");
+            if(native||row.value("nativeView",false)){
+                requireSkill(user,"可执行主界面需要由用户应用");
+                requireSkill(selected()!=id,"改版前请先切换到其他界面");
+                row.erase("nativeRevision");
+            }
+            row["nativeView"]=native;
+            row["isUI"]=true;
+            row["isWidget"]=widget;
+            if(selected()==id)row["pin"]=row["priority"]="P0";
+        }else row["isUI"]=false;
         for(auto& t:m.value("tools",json::array()))for(auto& [other,loaded]:active.items())
             if(other!=id)for(auto& prev:loaded.value("tools",json::array()))
                 requireSkill(prev.at("name")!=t.at("name"),"name in use");
@@ -604,18 +738,29 @@ json Registry::action(json args,bool user){
             requireSkill(std::find(history.begin(),history.end(),arg)!=history.end(),"unknown revision");
             row["revision"]=arg;
             auto m=checked(id,row);
-            if(index.at("ui")==id)requireSkill(m.contains("ui"),"active UI required");
+            requireSkill((m.contains("ui")&&m.at("ui").value("role","main")=="widget")==
+                         row.value("isWidget",false),"不能回滚为另一类界面");
+            if(selected()==id||row.value("isUI",false))requireSkill(m.contains("ui"),"active UI required");
+            bool native=m.contains("ui")&&m.at("ui").contains("entry");
+            if(native||row.value("nativeView",false)){
+                requireSkill(user&&selected()!=id,"请先切换界面，再由用户回滚");
+                row["nativeView"]=native;row.erase("nativeRevision");
+            }
             row["description"]=m.value("description",id);
             row["bytes"]=m.value("instructions","").size()+m.value("tools",json::array()).dump().size();
         }else if(op=="remove"){
             requireSkill(!drafts.contains(id),"discard draft first");
-            requireSkill(index.at("ui")!=id,"select fallback UI first");
+            requireSkill(selected()!=id,"请先切换到其他界面");
             index["removed"][id]=row;
             entries.erase(id);
             persist();
             active.erase(id);
+            c.state["widgets"].erase(id);
+            if(row.value("isUI",false))c.state["viewsChanged"]=true;
             c.state["temporarySkills"].erase(id);
             return out;
+        }else if(selected()==id&&(op=="disable"||op=="unload"||op=="auto"||op=="scope"||(op=="pin"&&arg!="P0"))){
+            throw std::runtime_error("请先切换到其他界面，或 /ui reset");
         }else if(op=="pin"){
             requireSkill(arg=="P0"||arg=="P1"||arg=="P2","expected P0/P1/P2");
             row["pin"]=row["priority"]=arg;
@@ -632,18 +777,32 @@ json Registry::action(json args,bool user){
         }else if(op=="enable"||op=="disable") row["disabled"]=op=="disable";
         else if(op=="lock"||op=="unlock") row["locked"]=op=="lock";
         else if(op=="ui"){
-            out["preview"]=manifest(version(id,rev),id).at("ui");
+            auto spec=checked(id,row);
+            requireSkill(spec.contains("ui"),"此 Skill 不提供界面");
+            requireSkill(!row.value("isWidget",false),"状态挂件请使用 load");
+            out["preview"]=spec.at("ui");
             if(arg!="select") return out;
-            index["ui"]=id;
+            requireSkill(!c.safe,"安全模式下请使用 /ui reset，退出后再选择界面");
+            requireSkill(args.value("expected",rev)==rev,"界面版本已变更，请重新预览");
+            if(spec.at("ui").contains("entry")){
+                requireSkill(user&&c.prepareUi&&args.value("run",false),"运行原生程序仅限全屏，确认信任后输入 /ui run "+id);
+                row["nativeRevision"]=rev;
+                entries[id]=row;
+            }
+            choose(id);
+            row["isUI"]=true;
             row["priority"]=row["pin"]="P0";
         }else if(op!="load"&&op!="reload"&&op!="unload") throw std::runtime_error("unknown skill action");
     }
     auto old=active;
-    auto ui=c.state.value("ui",json::object());
+    auto oldWidgets=c.state.value("widgets",json::object());
+    auto previousUi=c.state.value("ui",json::object());
+    auto oldId=c.state.value("uiId",""),oldRev=c.state.value("uiRev","");
     try{
         if(op=="disable"||op=="unload"){
             active.erase(id);
-            if(index.at("ui")==id) c.state.erase("ui");
+            c.state["widgets"].erase(id);
+            if(selected()==id) c.state.erase("ui");
         }else if(op=="load"||op=="reload"||op=="apply"||op=="rollback"||op=="ui"){
             requireSkill(!row.value("disabled",false),"disabled");
             if(!c.safe){
@@ -660,10 +819,15 @@ json Registry::action(json args,bool user){
         }else if(op!="load"&&op!="reload"&&op!="unload") persist();
     }catch(...){
         active=old;
-        c.state["ui"]=ui;
+        c.state["widgets"]=oldWidgets;
+        c.state["ui"]=previousUi;
+        c.state["uiId"]=oldId;c.state["uiRev"]=oldRev;
+        if(oldId.empty())c.state.erase("uiId");
+        if(oldRev.empty())c.state.erase("uiRev");
         throw;
     }
     if(op=="apply"&&!temporary)forget();
+    if(row.value("isUI",false))c.state["viewsChanged"]=true;
     if(op=="apply"||op=="rollback"||op=="load"||op=="reload"||op=="unload"||op=="disable"||op=="ui"){
         c.state["automaticSkills"].erase(id);
         c.state["manualSkills"][id]=true;
@@ -671,9 +835,105 @@ json Registry::action(json args,bool user){
     }
     row.erase("checksums");
     out["entry"]=row;
-    out["loaded"]=active.contains(id);
+    out["loaded"]=active.contains(id)||c.state.value("uiId","")==id||c.state["widgets"].contains(id);
     return out;
 }
+}
+
+void installViews(Context& c){
+    if(c.safe||c.child||!c.state.value("trusted",false))return;
+    // v0.6 indexed UI and ordinary Skills together. Inspect old descriptors
+    // once, without running any Skill, before exposing the chooser.
+    {
+        Registry old(c);
+        if(!old.index.value("uiIndexV1",false)){
+            old.lock();
+            for(auto& [id,row]:old.index.at("entries").items()){
+                if(row.contains("isUI")||row.value("revision","").empty())continue;
+                try{
+                    auto dir=old.version(id,row.at("revision"));
+                    row["isUI"]=fs::exists(dir/"skill.json") &&
+                        json::parse(readText(resource(dir,"skill.json"))).contains("ui");
+                }catch(const std::exception&){/* Rechecked before activation. */}
+            }
+            old.index["uiIndexV1"]=true;
+            old.persist();
+        }
+    }
+    for(auto& seed:ui::seeds){
+        try{
+            Registry reg(c);
+            auto& index=reg.index;
+            if(index.at("entries").contains(seed.id)||
+               (index.contains("removed")&&index.at("removed").contains(seed.id)))continue;
+            reg.seed=&seed;
+            // Ordinary immutable snapshots, tests and git commits. Bootstrap has
+            // no executable entry and never overwrites an installed version.
+            auto draft=reg.action({{"action","create"},{"id",seed.id}},true);
+            if(draft.contains("exists"))continue;
+            reg.action({{"action","apply"},{"id",seed.id}},true);
+        }catch(const std::exception& e){
+            if(c.emit)c.emit(string(seed.id)+" 初始化失败，可使用 /ui reset。"+e.what()+"\n");
+        }
+    }
+}
+
+json availableViews(Context& c){
+    json result={{"selected",c.state.value("uiId","nil-rescue")},{"views",json::array()}};
+    if(c.safe||c.child||!c.state.value("trusted",false))return result;
+    Registry reg(c);
+    const auto& rows=reg.index.at("entries");
+    auto current=c.state.value("uiId","");
+    if(rows.contains(current)&&rows.at(current).value("nativeView",false)&&
+        rows.at(current).value("nativeRevision","")!=c.state.value("uiRev",""))
+        result["selected"]="nil-rescue";
+    for(const auto& [id,row]:rows.items()){
+        if(!reg.visible(row)||row.value("disabled",false)||
+           (!row.value("isUI",false)&&id!=reg.selected()))continue;
+        if(row.value("isWidget",false)){
+            if(c.state["widgets"].contains(id)){
+                const auto& m=c.state["widgets"].at(id);
+                if(m.at("revision")==row.at("revision"))result["widgets"].push_back(m.at("ui"));
+            }
+            continue;
+        }
+        try{
+            auto m=reg.checked(id,row);
+            if(!m.contains("ui"))continue;
+            result["views"].push_back({{"id",id},{"revision",m.at("revision")},{"native",m.at("ui").contains("entry")},
+                {"description",row.value("description",id)},{"ui",m.at("ui")}});
+        }catch(const std::exception& e){
+            result["errors"][id]=e.what();
+        }
+    }
+    return result;
+}
+
+string selectView(Context& c,const string& requested,const string& revision,bool run){
+    requireSkill(!c.child&&c.state.value("trusted",false),"请先确认项目信任");
+    Registry reg(c);
+    reg.lock();
+    string id=requested;
+    if(!run&&revision.empty()&&id=="reset")id="nil-rescue";
+    if(!run&&revision.empty()&&id=="back"){
+        requireSkill(reg.index.contains("previousUI")&&reg.index["previousUI"].contains(reg.project),"没有上一个界面");
+        id=reg.index.at("previousUI").at(reg.project);
+    }
+    requireSkill(!c.safe||id=="nil-rescue","安全模式仅允许 /ui reset");
+    json operation={{"action","ui"},{"id",id},{"revision","select"},{"run",run}};
+    if(!revision.empty())operation["expected"]=revision;
+    reg.action(operation,true);
+    return id;
+}
+
+// A crashed revision must not keep restarting at the next launch.
+void forgetViewApproval(const fs::path& root,const string& id,const string& revision){
+    Context ctx;ctx.root=root;
+    Registry reg(ctx);reg.lock();
+    auto& rows=reg.index.at("entries");
+    if(!rows.contains(id)||rows.at(id).value("nativeRevision","")!=revision)return;
+    rows[id].erase("nativeRevision");
+    reg.persist();
 }
 
 void initSkills(Context& c){
@@ -682,13 +942,12 @@ void initSkills(Context& c){
     c.state["manualSkills"]=json::object();
     c.state["temporarySkills"]=json::object();
     c.state["activeSkills"]=json::object();
+    c.state["widgets"]=json::object();
     c.state["skillCandidates"]=json::object();
     c.state["drafts"]=json::array();
-    c.state.erase("ui");
+    c.state.erase("ui");c.state.erase("uiId");c.state.erase("uiRev");
     if(c.safe) return;
     Registry registry(c);
-    if(registry.index.at("ui")=="nil-default")
-        c.state["ui"]={{"prompt","nil> "},{"greeting","Nil  /help"}};
     registry.startup(false);
 }
 json skillCatalog(Context& c){return Registry(c).catalog(true);}
@@ -737,7 +996,7 @@ string skillPrompt(Context& c){
     auto& active=c.state["activeSkills"];
     registry.overlay();
     for(auto& [id,row]:registry.index.at("entries").items()){
-        if(!registry.visible(row)||row.value("disabled",false)) continue;
+        if(!registry.visible(row)||row.value("disabled",false)||row.value("isUI",false)) continue;
         if(active.contains(id)){
             if(active.at(id).at("revision")==row.at("revision")&&active.at(id).contains("instructions")) prompt+="\n"+active.at(id).value("instructions","");
         }else if(row.at("priority")=="P1"&&directory.size()<4096)directory+=clipped("\nSkill "+id+" "+clipped(row.value("description",""),256),4096-directory.size());

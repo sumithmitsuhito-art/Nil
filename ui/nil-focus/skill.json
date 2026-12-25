@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "id": "nil-focus",
+  "description": "聚焦 · 顶部输入，紧凑消息与右侧会话栏",
+  "ui": {
+    "apiVersion": 1,
+    "role": "main",
+    "title": "Focus",
+    "prompt": "✦ ",
+    "greeting": "聚焦视图 · F6 更换界面",
+    "layout": ["header", "input", "history", "status", "keys"],
+    "compact": true,
+    "sidebar": {
+      "side": "right", "width": 27, "minColumns": 96,
+      "fields": ["project", "model", "thinking", "session", "activity", "queue", "usage"]
+    },
+    "theme": {
+      "background": "#181722", "panel": "#262639", "selection": "#43375B",
+      "accent": "#D8B4FE", "secondary": "#93C5FD", "text": "#EEEAF8",
+      "dim": "#A9A7BF", "warning": "#FCD18E", "error": "#FDA4AF"
+    },
+    "labels": { "user": "问题", "assistant": "答复", "tool": "执行" },
+    "welcome": ["@  引用路径     /  查找命令", "F2 历史    F3 工具    F4 思考", "F6 更换界面    F12 应急视图"],
+    "bindings": { "F2": "history", "F3": "tools", "F4": "thinking", "F5": "follow" }
+  }
+}

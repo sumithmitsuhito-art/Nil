@@ -2,7 +2,7 @@
 
 [首页](../README.md) · [当前版本与限制](Nil-Status.md) · [安全说明](../SECURITY.md)
 
-本篇面向 0.6.0。文中的 `/命令` 在 Nil 内输入，`nil --参数` 在终端中运行。尖括号表示需要替换的值，方括号表示可选参数。按 `/` 打开内置命令选择，当前程序的 `--help` 是启动参数的直接依据。
+本篇面向 0.7.0。文中的 `/命令` 在 Nil 内输入，`nil --参数` 在终端中运行。尖括号表示需要替换的值，方括号表示可选参数。按 `/` 打开内置命令选择，当前程序的 `--help` 是启动参数的直接依据。
 
 ## 启动与工作目录
 
@@ -13,7 +13,7 @@
 | `nil doctor` | 检查数据目录和自带的 Git 与 Bash |
 | `nil --continue`、`nil --resume` | 继续最近会话、选择已有会话 |
 | `nil --no-session` | 不保存对话。它不能阻止命令写入文件 |
-| `nil --plain`、`nil --safe` | 改用逐行交互、禁止自动加载 Skill。需要时可以组合 |
+| `nil --plain`、`nil --safe` | 前者改用逐行交互，后者用逐行应急界面并禁用自动加载和模型工具 |
 | `nil -p "任务"`、`nil --json "任务"` | 非交互回答、逐行事件。会向 DeepSeek 发送允许的上下文并消耗额度 |
 
 ## 保存和更换密钥
@@ -30,6 +30,8 @@
 密文位于 `nil.exe` 旁的 `data\credentials\deepseek.dpapi`。Nil 使用 [Windows DPAPI](https://learn.microsoft.com/zh-cn/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata) 的当前用户保护。换电脑或 Windows 账户后通常需要重新输入。若提示文件损坏或不可解密，确认自己能重新获取 Key 后，先用 `/auth clear` 清除旧密文，再执行 `/auth`。此机制不能防止以同一账户运行的其他程序解密文件，仍应保护好运行目录。
 
 ## 全屏操作
+
+在可信项目的全屏模式按 `F6` 选择界面，或输入 `/ui nil-focus`。按 `F12` 回到内置界面。原生界面能读取未发送草稿，只运行可信版本。详见[界面 Skill](UI-Skills.md)。
 
 用 Windows Terminal 打开项目后直接启动即可。终端显示异常时，启动命令末尾加 `--plain` 切回逐行交互，此时模型和思考强度可按编号选择。标准输入或输出重定向时自动使用逐行模式，无参查询不会等待选择。
 

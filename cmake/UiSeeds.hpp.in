@@ -1,0 +1,9 @@
+#pragma once
+namespace nil::ui {
+struct Seed { const char *id, *manifest, *instructions; };
+// Bundled sources are only used to provision missing repositories and for recovery.
+inline constexpr Seed seeds[] = {
+    {"nil-default", R"nil(@NIL_DEFAULT_JSON@)nil", R"nil(@NIL_DEFAULT_MD@)nil"},
+    {"nil-focus", R"nil(@NIL_FOCUS_JSON@)nil", R"nil(@NIL_FOCUS_MD@)nil"}
+};
+}

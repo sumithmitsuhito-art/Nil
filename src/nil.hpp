@@ -16,6 +16,9 @@ struct Context {
     std::function<void(string)> emit;
     std::function<void(const string&,const string&)> display;
     std::function<void(string)> progress;
+    // UI validation is deliberately separate from conversation/tool events.
+    std::function<void(const json&)> checkUi;
+    std::function<void(const fs::path&,const json&)> prepareUi;
     void output(const string& text,const string& role) const {
         if(display)display(text,role);
         else emit(text);

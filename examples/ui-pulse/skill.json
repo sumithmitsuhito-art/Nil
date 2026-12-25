@@ -1,0 +1,15 @@
+{
+  "id": "ui-pulse",
+  "schemaVersion": 1,
+  "description": "Pulse · 独立原生绘制示例，F4 切换统计栏",
+  "ui": {
+    "role": "main", "apiVersion": 1,
+    "title": "Pulse",
+    "entry": "pulse.exe",
+    "prompt": "» ",
+    "greeting": "Pulse · F4 切换实时统计",
+    "layout": ["header", "status", "history", "input", "keys"],
+    "bindings": {"F4": "native"},
+    "theme": {"accent":"#79D9FF","secondary":"#F9C74F","background":"#0F1C28"}
+  }
+}

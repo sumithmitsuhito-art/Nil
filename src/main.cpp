@@ -70,13 +70,13 @@ struct Console {
         return !w.empty()||!cancelled;
     }
 };
-static const char* help=R"(Nil 0.6.0   Windows / DeepSeek Messages
+static const char* help=R"(Nil 0.7.0   Windows / DeepSeek Messages
 nil [--cwd DIR] [--safe] [--plain] [--trust] [--no-session | --continue | --resume [ID]] [任务]
 nil [-p | --json] [--trust] [--cwd DIR] 任务
 nil doctor | --version | --help
 --trust 本次信任项目，允许工具与进程按当前用户权限工作。
 --plain 使用逐行交互，输入或输出重定向时自动启用。
---safe 禁用模型工具、委派和 Skill 自动加载。--no-session 不保存对话，文件操作仍生效。
+--safe 使用应急逐行界面，禁用模型工具、委派和 Skill 自动加载。--no-session 不保存对话，文件操作仍生效。
 /auth 默认加密保存  /auth temp 仅本次  /auth status 查看来源  /auth clear 清除
 /model [ID]  /thinking [off|low|high|max]  /usage
 /context  /prompt  /rules  /pwd  /reload  /permissions [trust|revoke]
@@ -87,6 +87,8 @@ nil doctor | --version | --help
 全屏 Ctrl+T 切换思考显示，Ctrl+O 切换工具详情
 @ 补全路径，Ctrl+R 搜索输入历史，Ctrl+P 展开或折叠大段粘贴
 /skills 管理技能  /skills list  /skill ID  /agents  /jobs  /terminal  /diff  !命令  /quit
+/ui 预览主界面  /ui list  /ui ID  /ui back  /ui reset   F6 热切换   F12 应急视图
+/ui run ID  明确授权并运行受信任的原生界面（本机可执行程序，可见普通屏幕内容）
 )";
 static void fresh(Context& c){
     using namespace std::chrono;
@@ -113,6 +115,12 @@ static void openSession(Context& c,string id){
     activate(next);c=std::move(next);
 }
 
+static void refreshViews(Context& c,Tui* screen,bool force=false){
+    if(!screen||c.safe||!c.state.value("trusted",false))return;
+    auto data=availableViews(c);
+    screen->views(data,force);
+    if(data.contains("errors"))c.emit("部分界面版本未通过校验，请在 /skills 中回滚。\n");
+}
 static void manageSkills(Context& c,Tui& screen){
     string command,feedback;
     screen.busy(false);
@@ -130,6 +138,7 @@ static void manageSkills(Context& c,Tui& screen){
                 throw runtime_error("无效 Skill 操作");
         }catch(const std::exception& e){feedback=e.what();}
         c.emit=std::move(emit);
+        refreshViews(c,&screen,command.rfind("/skills ui ",0)==0);
         feedback=redact(feedback,c.key);
         command.clear();
     }
@@ -149,7 +158,7 @@ int cli(int argc,wchar_t** argv){
     for(int i=1;i<argc;++i){
         string a=fs::path(argv[i]).u8string();
         if(a=="--help"||a=="--version"){
-            std::cout<<(a=="--help"?help:"Nil 0.6.0\n")<<(c.root/"data").u8string()<<"\n";return 0;
+            std::cout<<(a=="--help"?help:"Nil 0.7.0\n")<<(c.root/"data").u8string()<<"\n";return 0;
         }else if(a=="--cwd"&&i+1<argc)c.cwd=argv[++i];
         else if(a=="--plain")plain=true;
         else if(a=="--safe")c.safe=true;
@@ -190,7 +199,7 @@ int cli(int argc,wchar_t** argv){
     std::unique_ptr<Tui> screen;
     DWORD outMode{};
     bool terminal=!single&&console.interactive&&GetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE),&outMode);
-    if(terminal&&!plain){
+    if(terminal&&!plain&&!c.safe){
         screen=std::make_unique<Tui>([]{cancelled=true;});
         if(!screen->active())screen.reset();
     }
@@ -203,7 +212,7 @@ int cli(int argc,wchar_t** argv){
             if(c.safe)info+=" · safe";
             if(c.key.empty())info+=" · /auth";
             screen->update({c.cwd.u8string(),c.model,c.thinking,status,info,trusted,
-                            c.state.value("ui",json::object()).value("prompt","")});
+                            c.state.value("ui",json::object()).value("prompt",""),c.session});
         };
         c.progress("");
     }
@@ -247,7 +256,25 @@ int cli(int argc,wchar_t** argv){
         if(!id.empty())openSession(c,id);
     }
     struct Cleanup {Context& c;~Cleanup(){if(c.state.value("trusted",false))shutdownSkills(c);}} cleanup{c};
-    initRuntime(c);if(trusted)initSkills(c);
+    c.checkUi=Tui::trial;
+    if(screen){
+        screen->onViewFailure([root=c.root](const string& id,const string& rev){
+            forgetViewApproval(root,id,rev);
+        });
+        c.prepareUi=[&](const fs::path& path,const json& m){
+            screen->prepare(launchView(path),m);
+        };
+    }
+    auto initialize=[&]{
+        initRuntime(c);
+        if(!trusted)return;
+        initSkills(c);
+        if(!single&&!c.safe&&screen){
+            installViews(c);
+            refreshViews(c,screen.get(),true);
+        }
+    };
+    initialize();
     if(!id.empty())restoreReport(c);
     auto ui=c.state.value("ui",json::object());
     if(screen){
@@ -317,7 +344,7 @@ int cli(int argc,wchar_t** argv){
                     if(arg=="trust"||arg=="revoke"){
                         trust(c,arg=="trust");
                         if(arg=="revoke"){c.emit("授权已撤销，退出当前会话\n");break;}
-                        if(!trusted){c.state["trusted"]=true;trusted=true;initRuntime(c);initSkills(c);}
+                        if(!trusted){c.state["trusted"]=true;trusted=true;initialize();}
                     }
                     c.emit(project+(trusted?" 已信任\n":" 未信任\n"));
                 }else if(cmd=="/new"||cmd=="/resume"||cmd=="/clone"||cmd=="/fork"||cmd=="/fork-from"){
@@ -331,8 +358,7 @@ int cli(int argc,wchar_t** argv){
                     else if(cmd!="/new")duplicate(c,cmd=="/fork-from"?arg:c.session,next.session,cmd=="/fork"?arg:"");
                     c=std::move(next);
                     activate(c);
-                    initRuntime(c);
-                    if(trusted)initSkills(c);
+                    initialize();
                     restoreReport(c);
                     c.emit(c.session+"\n");
                 }else if(cmd=="/tree"||cmd=="/context"||cmd=="/prompt"||cmd=="/compact"||cmd=="/name"||
@@ -340,6 +366,25 @@ int cli(int argc,wchar_t** argv){
                          cmd=="/window"||cmd=="/export"||cmd=="/show"||cmd=="/usage"||cmd=="/session")
                     conversationCommand(c,cmd,arg);
                 else if(cmd=="/retry")line.clear();
+                else if(cmd=="/ui"){
+                    if(!trusted)throw runtime_error("请先检查 /permissions");
+                    if(!screen&&!c.safe)installViews(c);
+                    if(arg.empty()||arg=="list"){
+                        auto list=availableViews(c);
+                        for(auto& entry:list.at("views"))entry.erase("ui");
+                        c.emit(list.dump(2)+"\n");
+                    }else{
+                        std::istringstream args(arg);
+                        auto name=nextWord(args);
+                        bool run=name=="run";
+                        if(run)name=nextWord(args);
+                        auto expected=nextWord(args);
+                        if(name.empty()||!nextWord(args).empty())throw runtime_error("/ui ID | run ID | back | reset");
+                        auto selected=selectView(c,name,expected,run);
+                        refreshViews(c,screen.get(),true);
+                        c.emit("当前界面 "+selected+"\n");
+                    }
+                }
                 else if(cmd=="/skills"&&arg.empty()&&screen){
                     if(!trusted)throw runtime_error("项目未信任，使用 /permissions trust 后可管理 Skill");
                     manageSkills(c,*screen);
@@ -349,9 +394,14 @@ int cli(int argc,wchar_t** argv){
                     runtimeCommand(c,line);
                 }
                 else if(!trusted||(!runtimeCommand(c,line)&&!skillCommand(c,line)))throw runtime_error("命令不可用，请检查 /permissions 和 /help");
+                else if(cmd=="/skills"||cmd=="/reload")refreshViews(c,screen.get(),cmd=="/reload"||arg.rfind("ui ",0)==0);
                 if(cmd!="/retry")continue;
             }
             auto answer=runAgent(c,line);
+            if(!single&&screen&&c.state.value("viewsChanged",false)){
+                refreshViews(c,screen.get());
+                c.state.erase("viewsChanged");
+            }
             if(events)std::cout<<json{{"event","done"},{"answer",answer},{"session",c.session},
                 {"meter",c.state.value("meter",json::object())}}.dump()<<"\n";
             else if(single)std::cout<<answer<<"\n";

@@ -4,6 +4,10 @@
 
 namespace nil {
 json skillCatalog(Context&);
+void installViews(Context&);
+json availableViews(Context&);
+std::string selectView(Context&,const std::string& id,const std::string& revision={},bool run=false);
+void forgetViewApproval(const fs::path& root,const string& id,const string& revision);
 void skillSession(Context&);
 inline void requireSkill(bool ok, const string& message) {
     if(!ok) throw std::runtime_error(message);

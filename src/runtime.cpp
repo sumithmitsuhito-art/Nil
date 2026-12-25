@@ -1,4 +1,6 @@
 #include "nil.hpp"
+#include "view_peer.hpp"
+#include <condition_variable>
 #include <windows.h>
 #include <winioctl.h>
 #include <bcrypt.h>
@@ -172,6 +174,76 @@ struct Child {
         }
     }
 };
+// One pipe pump per *active native* view. Blocking I/O stays off the console
+// thread. A broken/timed-out peer loses its entire job, not just the process.
+class PipeView final : public ViewPeer {
+    Child child;
+    std::mutex mu;
+    std::condition_variable signal;
+    string payload,response;
+    bool done=false,dead=false,stop=false;
+    std::thread pump;
+
+    void exchange(){
+        try{
+            for(;;){
+                std::unique_lock lock(mu);
+                signal.wait(lock,[&]{return stop||!payload.empty();});
+                if(stop)return;
+                string msg;
+                msg.swap(payload);
+                lock.unlock();
+                child.send(msg);
+                string answer;
+                char block[8192];
+                for(;;){
+                    DWORD read=0;
+                    if(!ReadFile(child.out,block,sizeof block,&read,nullptr)||!read)
+                        throw std::runtime_error("UI EOF");
+                    answer.append(block,read);
+                    if(answer.size()>1048576)throw std::runtime_error("UI frame too large");
+                    if(answer.find('\n')!=string::npos)break;
+                }
+                lock.lock();
+                response.swap(answer);
+                done=true;
+                signal.notify_one();
+            }
+        }catch(...){
+            std::lock_guard lock(mu);
+            dead=true;signal.notify_one();
+        }
+    }
+public:
+    explicit PipeView(const Path& path)
+        :child(checked(path.parent_path()),{checked(path).u8string()}){
+        child.err.reset();
+        pump=std::thread([this]{exchange();});
+    }
+    ~PipeView(){
+        {std::lock_guard lock(mu);stop=true;signal.notify_one();}
+        child.job.reset();
+        if(pump.joinable())pump.join();
+    }
+    bool alive() override{
+        return !child.finished();
+    }
+    string request(string msg,unsigned timeoutMs) override{
+        require(msg.size()<=1048576,"界面输入过大");
+        msg+='\n';
+        std::unique_lock lock(mu);
+        require(!dead&&alive(),"界面程序已退出");
+        done=false;payload=std::move(msg);
+        signal.notify_one();
+        if(!signal.wait_for(lock,std::chrono::milliseconds(timeoutMs),[&]{return done||dead;})){
+            stop=true;
+            throw std::runtime_error("界面响应超时");
+        }
+        require(!dead&&done,"界面管道中断或响应过大");
+        return std::move(response);
+    }
+};
+
 // WinINet creates a legacy alias under the private USERPROFILE. Inspect its
 // substitute name before following anything, even a link that resolves back in.
 bool cacheAlias(const Path& path,DWORD attrs){
@@ -200,6 +272,9 @@ bool cacheAlias(const Path& path,DWORD attrs){
     auto final=fs::canonical(path,ec);
     return !ec&&same(final,target);
 }
+}
+std::unique_ptr<ViewPeer> launchView(const fs::path& executable){
+    return std::make_unique<PipeView>(executable);
 }
 void initData(){
     auto root=home()/"data";

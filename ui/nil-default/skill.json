@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "id": "nil-default",
+  "description": "工作台 · 对话优先，底部输入",
+  "ui": {
+    "apiVersion": 1,
+    "role": "main",
+    "title": "Nil",
+    "prompt": "› ",
+    "greeting": "Nil  /help",
+    "layout": ["header", "history", "status", "input", "keys"],
+    "theme": {
+      "background": "#10161F", "panel": "#1C2733", "selection": "#1A4446",
+      "accent": "#5EEAC9", "secondary": "#89BFFF", "text": "#DCE6F0",
+      "dim": "#90A4B9", "warning": "#F4C67B", "error": "#FF8F8E"
+    },
+    "labels": { "user": "你", "assistant": "Nil", "tool": "工具" },
+    "welcome": [
+      "/ui  或  F6     预览和更换界面",
+      "/skills         管理本地能力",
+      "@               引用项目路径",
+      "Ctrl+R          搜索输入历史"
+    ],
+    "bindings": { "F2": "history", "F3": "tools" }
+  }
+}

@@ -14,6 +14,13 @@ struct SkillPanel {
     vector<string> ids;
     Draft search,entry;
     vector<Draft> fields;
+    bool uiEditor=false,inspectLayout=false;
+    Surface sample;
+    J layoutValue(){
+        auto config=J::parse(utf(fields.at(2).text));
+        ui::validate(config);
+        return config;
+    }
     int index=0,choice=0,field=0,scroll=0,limit=0,pageSize=1,cols=20;
 
     static W text(const J& data,const string& key){
@@ -23,6 +30,8 @@ struct SkillPanel {
     }
     static W status(const J& row){
         W s=row.value("revision","").empty()?L"未发布":row.value("disabled",false)?L"禁用":
+            row.value("isWidget",false)?(row.value("loaded",false)?L"挂件开启":L"挂件关闭"):
+            row.value("isUI",false)?(row.value("selected",false)?L"主界面":L"可选界面"):
             row.value("loaded",false)?L"已加载":L"已保存";
         if(row.contains("draft"))s+=L" · 草稿";
         if(row.value("locked",false))s+=L" · 锁定";
@@ -80,7 +89,8 @@ struct SkillPanel {
         if(target==Templates){
             auto cmd="new "+utf(entry.text);
             add(L"提示词 · 支持 {{args}}",cmd+" prompt");add(L"说明 · SKILL.md",cmd);
-            add(L"工具 · 包含可执行脚本",cmd+" tool");add(L"界面 · 自定义提示符",cmd+" ui");return;
+            add(L"工具 · 包含可执行脚本",cmd+" tool");add(L"界面 · 主布局和主题",cmd+" ui");
+            add(L"挂件 · 状态栏",cmd+" widget");return;
         }
         const auto& r=entries.at(id);
         if(target==Versions){
@@ -95,7 +105,7 @@ struct SkillPanel {
         bool published=!r.value("revision","").empty(),draft=r.contains("draft");
         bool loaded=r.value("loaded",false),locked=r.value("locked",false),disabled=r.value("disabled",false);
         if(draft){
-            add(L"撰写提示词与说明","draft "+id);
+            add(L"编辑内容与界面","draft "+id);
             add(L"检查草稿","check "+id);add(L"比较差异","diff "+id);
             add(L"运行测试","test "+id,L"将执行草稿里的本地测试，请先核对来源与代码");
             add(L"应用草稿","apply "+id,L"将执行本地测试，发布并切换版本，请先核对差异");
@@ -103,21 +113,27 @@ struct SkillPanel {
         add(L"查看详情",":details");
         if(published){
             add(L"查看说明与清单","inspect "+id);
-            if(!disabled)add(loaded?L"本次卸载":L"本次加载",(loaded?"unload ":"load ")+id);
+            bool view=r.value("isUI",false)&&!r.value("isWidget",false),current=r.value("selected",false);
+            if(!disabled&&!view)add(loaded?L"本次卸载":L"本次加载",(loaded?"unload ":"load ")+id);
+            if(!view){
             add(L"固定 P0 · 启动加载","pin "+id+" P0",L"下次启动将自动加载");
             add(L"固定 P1 · 按需加载","pin "+id+" P1");add(L"固定 P2 · 手动加载","pin "+id+" P2");
             add(L"恢复自动分级","auto "+id);
+            }
             if(!draft)add(L"编辑 · 创建草稿","edit "+id);
             add(L"历史与回滚",":versions");
             add(locked?L"解除版本锁":L"锁定版本",(locked?"unlock ":"lock ")+id,locked?L"允许自动改版":L"");
-            add(disabled?L"启用":L"禁用",(disabled?"enable ":"disable ")+id,disabled?L"恢复此范围的可用性":L"撤下此范围的能力");
+            if(!current)add(disabled?L"启用":L"禁用",(disabled?"enable ":"disable ")+id,disabled?L"恢复此范围的可用性":L"撤下此范围的能力");
             bool global=r.value("scope","")=="global";
             add(global?L"仅当前项目使用":L"设为全局","scope "+id+(global?" project":" global"),L"将改变其他项目可见的 Skill");
-            add(L"预览界面","ui "+id);
-            add(L"切换界面","ui "+id+" select",L"将启用该界面并固定为 P0");
+            if(view&&!disabled){
+                add(L"查看界面定义 · F6 可预览","ui "+id);
+                if(!current&&!r.value("nativeView",false))add(L"切换界面","ui "+id+" select",L"将启用该界面并固定为 P0");
+                if(r.value("nativeView",false))add(L"原生程序 · 使用 /ui run "+wide(id),":details");
+            }
             if(!draft){
                 add(L"从本地来源更新","update "+id,L"将读取原目录并建立候选版本");
-                add(L"解除登记","remove "+id,L"从列表移除，保留仓库与历史");
+                if(!current)add(L"解除登记","remove "+id,L"从列表移除，保留仓库与历史");
             }
         }
         if(draft)add(L"撤下草稿","discard "+id,L"将解除当前草稿关联");
@@ -138,10 +154,13 @@ struct SkillPanel {
             show(L"操作未完成",wide(feedback),page);return;
         }
         if(last=="draft"){
-            fields.assign(result.contains("prompt")?3:2,Draft{});
+            uiEditor=result.contains("ui");
+            inspectLayout=false;
+            fields.assign(uiEditor||result.contains("prompt")?3:2,Draft{});
             field=0;int i=0;
             for(string key:{"description","instructions","prompt"})
                 if(i<int(fields.size()))fields[i++].set(text(result,key));
+            if(uiEditor)fields[2].set(wide(result.at("ui").dump(2)));
             page=Editor;return;
         }
         if(page==Tools)menu(Tools);
@@ -176,7 +195,7 @@ struct SkillPanel {
         return page==Editor?&fields[field]:nullptr;
     }
     void paste(const W& value){
-        if(done)return;
+        if(done||inspectLayout)return;
         if(auto d=editor()){
             d->insert(page==Editor&&field>0?value:flat(value));
             if(page==List)filter();
@@ -196,6 +215,10 @@ struct SkillPanel {
     }
     void key(int k,wchar_t c,bool ctrl=false,bool shift=false){
         if(done)return;
+        if(inspectLayout){
+            if(k==VK_ESCAPE||k==VK_F5||k==VK_RETURN||ctrl&&k=='C')inspectLayout=false;
+            return;
+        }
         note.clear();
         if(k==VK_ESCAPE||ctrl&&k=='C'){back();return;}
         int dir=k==VK_UP?-1:k==VK_DOWN?1:k==VK_PRIOR?-pageSize:k==VK_NEXT?pageSize:0;
@@ -234,10 +257,21 @@ struct SkillPanel {
             run({L"导入本地目录","import "+utf(entry.text),L"复制到本体草稿目录，不修改原目录"});return;
         }else if(page==Editor){
             if(k==VK_TAB){field=(field+(shift?-1:1)+int(fields.size()))%int(fields.size());return;}
+            if(uiEditor&&k==VK_F5){
+                try{
+                    auto value=layoutValue();
+                    sample=Surface::parse({{"id",id},{"revision","draft"},{"ui",value}});
+                    inspectLayout=true;
+                }catch(const std::exception& e){note=wide(e.what());field=2;}
+                return;
+            }
             if(ctrl&&k=='S'){
                 J obj={{"description",utf(fields[0].text)},{"instructions",utf(fields[1].text)}};
-                if(fields.size()==3)obj["prompt"]=utf(fields[2].text);
-                run({L"保存草稿","write "+id+" "+obj.dump(),L"覆盖草稿中的说明与提示词，尚不发布"});return;
+                if(uiEditor){
+                    try{obj["ui"]=layoutValue();}
+                    catch(const std::exception& e){note=wide(e.what());field=2;return;}
+                }else if(fields.size()==3)obj["prompt"]=utf(fields[2].text);
+                run({L"保存草稿","write "+id+" "+obj.dump(),L"保存到草稿，尚不发布"});return;
             }
             if(k==VK_RETURN||ctrl&&k=='J'){
                 if(field)paste(L"\n");else field=1;
@@ -338,9 +372,9 @@ struct SkillPanel {
         }else if(page==Editor){
             title=L"编辑 · "+wide(id);
             row(1,W(field==0?L"[用途]":L" 用途 ")+(field==1?L" [说明]":L"  说明 ")+
-                (fields.size()<3?L"":field==2?L" [提示词]":L"  提示词 "),sky);
-            edit(2,bottom-2,field==0?L"输入用途":field==1?L"输入说明":L"输入提示词，{{args}} 代入调用参数");
-            footer=L"Ctrl+U 清空当前字段  Enter 换行";
+                (fields.size()<3?L"":uiEditor?(field==2?L" [界面 JSON]":L"  界面 JSON "):field==2?L" [提示词]":L"  提示词 "),sky);
+            edit(2,bottom-2,field==0?L"输入用途":field==1?L"输入说明":uiEditor?L"输入 ui 对象":L"输入提示词，{{args}} 代入调用参数");
+            footer=uiEditor?L"F5 预览布局   Ctrl+U 清空当前字段":L"Ctrl+U 清空当前字段  Enter 换行";
             help=L"Tab 切换  Ctrl+S 保存  Esc 返回";
         }else{
             title=page==Tools?L"更多 · 本体管理":page==Templates?L"新建 · "+entry.text:
