@@ -72,7 +72,8 @@ static void meterTest(){
     Stream clipped{c};
     bool blocked=false;
     try{
-        h.request(c,{{"max_tokens",30000}},clipped,[](const json&,Stream& r){
+        json clippedBody={{"max_tokens",30000}};
+        h.request(c,clippedBody,clipped,[](const json&,Stream& r){
             r.event({{"type","message_start"},{"message",json::object()}});
             r.event({{"type","content_block_start"},{"index",0},{"content_block",{{"type","tool_use"},{"name","write"},{"id","partial"}}}});
             r.event({{"type","content_block_delta"},{"index",0},{"delta",{{"type","input_json_delta"},{"partial_json","{"}}}});
@@ -148,8 +149,82 @@ static void modelTest(){
     c.model="unknown";prepare();
     expect(!p.incremental&&p.tools==tools);
 }
+static void budgetTest(){
+    Context c;
+    c.model="deepseek-v4-pro";c.thinking="high";c.session="budget-test";
+    c.cwd=c.root=fs::current_path();
+    c.state={{"temporary",true},{"project","mock"}};
+    string log;
+    c.emit=[&](const string& line){log+=line;};
+    auto configure=[&](string s){conversationCommand(c,"/budget",s);};
+    auto denied=[&](auto fn){
+        bool blocked=false;
+        try{fn();}catch(const std::runtime_error&){blocked=true;}
+        expect(blocked);
+    };
+    configure("tokens 10000");
+    configure("web 1");
+    configure("requests 4");
+    denied([&]{configure("web -1");});
+    denied([&]{configure("tokens 5x");});
+    denied([&]{configure("requests 1 extra");});
+    auto ledger=c.budget;
+    int a=7000,b=5000;
+    auto first=ledger->begin(1000,a);
+    auto second=ledger->begin(500,b);
+    expect(b==1500&&ledger->snapshot().at("running")==2);
+    denied([&]{ledger->begin(1,b);});
+    denied([&]{configure("reset");});
+    ledger->finish(first,3000,false);
+    ledger->finish(second,1000,false);
+    expect(!ledger->web().empty());
+    denied([&]{ledger->web();});
+    configure("reset");
+    configure("requests 1");
+    configure("tokens 0");
+    int preview=10;
+    denied([&]{ledger->begin(1,preview);});
+    configure("tokens 10000");
+    int sent=0;
+    auto send=[&](const json& body,Stream& r){
+        ++sent;expect(body.at("max_tokens")<10000&&body.at("max_tokens")>1);
+        r.started=r.done=r.finalUsage=true;r.reason="end_turn";r.text="ok";
+        r.blocks.push_back({{"type","text"},{"text","ok"}});
+        r.usage={{"input_tokens",100},{"cache_creation_input_tokens",1},{"cache_read_input_tokens",50},{"output_tokens",10}};
+    };
+    expect(loop(c,"go",send)=="ok"&&sent==1&&log.find("预算提醒")!=string::npos);
+    expect(ledger->snapshot()["tokens"]["used"]==161);
+    denied([&]{loop(c,"stop",send);});
+    expect(sent==1);
+    conversationCommand(c,"/tree","1");
+    denied([&]{loop(c,"still stopped",send);});
+    expect(sent==1);
+    Budget restored(history.tree.at(history.id).at("budget"));
+    denied([&]{restored.begin(1,a);});
+    configure("requests 3");
+    expect(loop(c,"",send)=="ok"&&sent==2);
+    configure("tokens 100000");
+    auto held=ledger->begin(55,a);
+    Budget interrupted(ledger->snapshot());
+    denied([&]{interrupted.begin(1,b);});
+    ledger->finish(held,0,true);
+    configure("requests 9");
+    denied([&]{ledger->begin(1,b);});
+    configure("reset");
+    denied([&]{loop(c,"disconnect",[](const json&,Stream& r){
+        r.started=true;throw std::runtime_error("offline");
+    });});
+    expect(ledger->snapshot().at("uncertain")==true&&ledger->snapshot().at("running")==0);
+    configure("off");
+    expect(ledger->snapshot().is_null()&&!history.tree.at(history.id).contains("budget"));
+    expect(ledger->begin(0,b)==-1);
+    configure("web 0");
+    denied([&]{webPost(c,"/v1/tools/search",json::object());});
+    expect(ledger->snapshot()["web"]["used"]==0);
+}
 int wmain(int argc,wchar_t** argv){
     try{
+        if(argc>1&&std::wstring(argv[1])==L"--budget"){budgetTest();return 0;}
         if(argc>1&&std::wstring(argv[1])==L"--models"){modelTest();return 0;}
         if(argc>1){meterTest();return 0;}
         transportTest();
@@ -259,16 +334,19 @@ int wmain(int argc,wchar_t** argv){
         conversationCommand(c,"/usage","");
         expect(transcript.find("压缩 offline")!=string::npos&&transcript.find("统计不全")!=string::npos);
         auto original=c.session;
+        conversationCommand(c,"/budget","requests 4");
         c.childModel="fast";c.childEffort="low";
         conversationCommand(c,"/child-model","fast");
         conversationCommand(c,"/window","56000");
         expect(history.effective(c)==56000);
         conversationCommand(c,"/window","auto");
-        history=Conversation{};c.childModel="auto";c.childEffort="auto";
+        history=Conversation{};c.budget.reset();c.childModel="auto";c.childEffort="auto";
         activate(c);
         expect(c.childModel=="fast"&&c.childEffort=="low"&&!history.customWindow);
+        expect(c.budget->snapshot()["requests"]["cap"]==4);
         duplicate(c,original,original+"-clone","");
         c.session+="-clone";activate(c);
+        expect(c.budget->snapshot().is_null());
         expect(c.childModel=="fast"&&c.childEffort=="low");
         expect(history.messages.back()["content"]=="last");
         conversationCommand(c,"/archive",original);

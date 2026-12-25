@@ -38,7 +38,7 @@ static string usageLine(const json& m){
                 " · 首块 "+std::to_string(m.value("firstMs",0LL))+" ms":"");
 }
 string usageFooter(const Context& c){
-    string tokens=std::to_string(c.state.value("tokens",0LL))+" tokens";
+    string tokens=std::to_string(c.state.value("tokens",0LL))+" tokens"+(c.budget?c.budget->footer():"");
     auto it=c.state.find("meter");
     if(it==c.state.end()||!it->contains("last"))return tokens;
     auto& m=*it;

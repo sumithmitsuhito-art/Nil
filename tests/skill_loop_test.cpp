@@ -209,8 +209,13 @@ int main(){
         requireSkill(fs::create_directory(root),"temp path collision");
         c=context(root,"one");
         exercise(c,false);
+        conversationCommand(c,"/budget","requests 50");
         c.models[c.model].inHistory=true;c.models[c.model].addition=true;
         exercise(c,true);
+        auto charges=c.budget->snapshot();
+        requireSkill(charges.at("requests").at("used")==16&&charges.at("running")==0,
+                     "expected 11 main, 1 fallback and 4 child calls "+charges.dump());
+        conversationCommand(c,"/budget","off");
         rejectUpdate(c);
         auto next=context(root,"two");
         reuse(next);

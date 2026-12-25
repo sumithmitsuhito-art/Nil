@@ -10,6 +10,7 @@
 #include <iomanip>
 #include <sstream>
 #include <ctime>
+#include "budget.hpp"
 
 namespace nil {
 using namespace std::chrono;
@@ -26,7 +27,7 @@ struct HttpHandle {
     HttpHandle(const HttpHandle&)=delete;
 };
 struct Connection {
-    HttpHandle session{WinHttpOpen(L"Nil/0.9.0",WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,nullptr,nullptr,WINHTTP_FLAG_ASYNC)};
+    HttpHandle session{WinHttpOpen(L"Nil/0.9.1",WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,nullptr,nullptr,WINHTTP_FLAG_ASYNC)};
     HttpHandle host{WinHttpConnect(session.h,L"api.deepseek.com",443,0)};
 };
 
@@ -135,6 +136,7 @@ static void post(Context& c,const string& path,const json& payload,std::function
 #include "models.inc"
 json webPost(Context& c,const string& endpoint,const json& body){
     if(endpoint!="/v1/tools/search"&&endpoint!="/v1/tools/fetch") throw runtime_error("不支持的端点");
+    if(c.budget)reportBudget(c,c.budget->web());
     string data;
     post(c,endpoint,body,[&](string s){data+=s;});
     auto reply=json::parse(data);
@@ -350,7 +352,6 @@ static string loop(Context& c,const string& prompt,Transport transport){
             body["messages"]=prefix.render(history.messages);
             if(c.thinking!="off")body["output_config"]={{"effort",c.thinking}};
             if(!prefix.tools.empty())body["tools"]=prefix.tools;
-            if(c.progress)c.progress("请求模型 · "+prefix.reason+" · 上限 "+body["max_tokens"].dump());
             return body;
         };
         auto body=build();

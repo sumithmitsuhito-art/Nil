@@ -15,7 +15,9 @@ struct ModelProfile {
     bool addition=false,inHistory=false,image=false;
     std::vector<string> levels={"low","high","max"};
 };
+struct Budget;
 struct Context {
+    std::shared_ptr<Budget> budget;
     fs::path root,cwd;
     string session,model,thinking,key,rules;
     string childModel="auto",childEffort="auto";

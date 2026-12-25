@@ -70,7 +70,7 @@ struct Console {
         return !w.empty()||!cancelled;
     }
 };
-static const char* help=R"(Nil 0.9.0   Windows / DeepSeek Messages
+static const char* help=R"(Nil 0.9.1   Windows / DeepSeek Messages
 nil [--cwd DIR] [--safe] [--plain] [--trust] [--no-session | --continue | --resume [ID]] [任务]
 nil [-p | --json] [--trust] [--cwd DIR] 任务
 nil doctor | --version | --help
@@ -81,6 +81,7 @@ nil doctor | --version | --help
 /model [ID]  /thinking [档位]  /usage  /cache 查看前缀变化与缓存统计
 /models 查看本地模型能力  /models refresh 联网更新 DeepSeek 清单
 /child-model [ID|auto]  /child-thinking [档位|auto]  选择后续子任务配置
+/budget 查看会话预算  /budget tokens|requests|web 数量  /budget reset|off
 /context  /prompt  /rules  /pwd  /reload  /permissions [trust|revoke]
 /session  /new  /resume [ID]  /sessions [搜索词]  /view ID  /name 名称
 /tree [节点]  /show 节点  /fork [节点]  /clone  /fork-from ID
@@ -160,7 +161,7 @@ int cli(int argc,wchar_t** argv){
     for(int i=1;i<argc;++i){
         string a=fs::path(argv[i]).u8string();
         if(a=="--help"||a=="--version"){
-            std::cout<<(a=="--help"?help:"Nil 0.9.0\n")<<(c.root/"data").u8string()<<"\n";return 0;
+            std::cout<<(a=="--help"?help:"Nil 0.9.1\n")<<(c.root/"data").u8string()<<"\n";return 0;
         }else if(a=="--cwd"&&i+1<argc)c.cwd=argv[++i];
         else if(a=="--plain")plain=true;
         else if(a=="--safe")c.safe=true;
@@ -385,7 +386,8 @@ int cli(int argc,wchar_t** argv){
                     c.emit(c.session+"\n");
                 }else if(cmd=="/tree"||cmd=="/context"||cmd=="/prompt"||cmd=="/compact"||cmd=="/name"||
                          cmd=="/sessions"||cmd=="/view"||cmd=="/archive"||cmd=="/restore"||cmd=="/delete"||
-                         cmd=="/window"||cmd=="/export"||cmd=="/show"||cmd=="/usage"||cmd=="/cache"||cmd=="/session")
+                         cmd=="/window"||cmd=="/export"||cmd=="/show"||cmd=="/usage"||cmd=="/cache"||
+                         cmd=="/budget"||cmd=="/session")
                     conversationCommand(c,cmd,arg);
                 else if(cmd=="/retry")line.clear();
                 else if(cmd=="/ui"){

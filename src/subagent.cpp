@@ -271,6 +271,7 @@ json agentCall(Context& c,json args,bool user){
         requireSkill(!a.task.empty()&&!a.acceptance.empty(),"task and acceptance required");
         auto& ctx=a.ctx;
         ctx.child=true;
+        ctx.budget=c.budget;
         ctx.root=c.root;
         ctx.key=c.key;
         ctx.session=c.session+"-"+a.id+"-"+std::to_string(GetTickCount64());

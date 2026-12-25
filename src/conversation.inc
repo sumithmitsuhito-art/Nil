@@ -97,6 +97,7 @@ json sessions(Context& c,const string& filter){
 }
 struct Conversation {
     RequestPrefix prefix;
+    std::shared_ptr<Budget> ledger;
     string session,name;
     bool archived=false;
     std::shared_ptr<void> lock;
@@ -177,6 +178,13 @@ struct Conversation {
         }
     }
     void save(Context& c,json e){
+        e.erase("budget");
+        if(ledger){
+            auto limits=ledger->snapshot();
+            if(!limits.is_null())e["budget"]=std::move(limits);
+        }else if(e.value("event","")=="archive"&&id&&tree.at(id).contains("budget")){
+            e["budget"]=tree.at(id).at("budget");
+        }
         e.update({{"time",duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count()},
             {"window",window},{"customWindow",customWindow},{"summaryTokens",summaryTokens},{"rate",rate},{"skills",versions(c)},
             {"meter",c.state.value("meter",json::object())}});
@@ -239,9 +247,14 @@ struct Conversation {
         if(room<=0)throw runtime_error("上下文不足，请 /compact 或 /new");
         return std::min({profile(c).output,room,budget});
     }
-    void request(Context& c,const json& body,Stream& reply,const Transport& send,bool summary){
+    void request(Context& c,json& body,Stream& reply,const Transport& send,bool summary){
+        ModelCharge charge(c,body,c.budget&&c.budget->tokenLimit()?estimate(body):0);
+        if(!summary&&c.progress)c.progress("请求模型 · "+prefix.reason+" · 上限 "+body["max_tokens"].dump());
         auto account=[&](bool interrupted){
             int total=recordUsage(c,reply,summary,interrupted);
+            bool unknown=!reply.finalUsage||measuredInput(reply.usage)<0||!tokenField(reply.usage,"output_tokens")||
+                !reply.usage.contains("cache_read_input_tokens")||!reply.usage.contains("cache_creation_input_tokens");
+            reportBudget(c,charge.settle(total,unknown));
             c.state["tokens"]=c.state.value("tokens",0LL)+total;
             if(summary)summaryTokens+=total;
             if(summary||interrupted)
@@ -251,6 +264,10 @@ struct Conversation {
         try{send(body,reply);reply.finish();}
         catch(...){
             if(reply.started||reply.done)account(true);
+            else if(charge.reserved>=0){
+                reportBudget(c,charge.settle(0,false));
+                save(c,{{"event","budget_attempt"}});
+            }
             throw;
         }
         account(false);
@@ -333,6 +350,27 @@ void activate(Context& c){
         Conversation next;next.load(c);
         if(next.archived)throw runtime_error("请先复原会话");
         history=std::move(next);
+    }
+    if(!c.child){
+        if(!history.ledger){
+            if(c.state.value("temporary",false)&&history.id){
+                auto& tip=history.tree.at(history.id);
+                c.model=tip.at("model");c.thinking=tip.at("thinking");
+                c.childModel=tip.value("childModel","auto");c.childEffort=tip.value("childEffort","auto");
+                c.state["tokens"]=tip.value("tokens",0LL);
+                c.state["meter"]=tip.value("meter",json::object());
+            }
+            // A child may still be charging an inactive session in this process.
+            static thread_local std::map<string,std::weak_ptr<Budget>> budgets;
+            auto& previous=budgets[c.session];
+            history.ledger=previous.lock();
+            if(!history.ledger){
+                auto saved=history.id?history.tree.at(history.id).value("budget",json(nullptr)):json(nullptr);
+                history.ledger=std::make_shared<Budget>(saved);
+                previous=history.ledger;
+            }
+        }
+        c.budget=history.ledger;
     }
 }
 void restoreReport(Context& c){
@@ -433,7 +471,16 @@ void conversationCommand(Context& c,string command,string arg){
     activate(c);
     if(command=="/sessions")c.emit(sessions(c,arg).dump(2)+"\n");
     else if(command=="/name")history.save(c,{{"name",arg},{"event","name"}});
-    else if(command=="/usage")showUsage(c,history.summaryTokens);
+    else if(command=="/usage"){
+        showUsage(c,history.summaryTokens);
+        if(c.budget&&!c.budget->snapshot().is_null())c.emit(c.budget->command(""));
+    }
+    else if(command=="/budget"){
+        if(c.child||!c.budget)throw runtime_error("仅主会话可设置预算");
+        auto message=c.budget->command(arg);
+        if(!arg.empty())history.save(c,{{"event","budget"}});
+        c.emit(message);
+    }
     else if(command=="/cache"){
         auto& p=history.prefix;
         c.emit("最近请求前缀 · "+(p.model.empty()?string("暂无"):p.model+" · "+p.reason)+

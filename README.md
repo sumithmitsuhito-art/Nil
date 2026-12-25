@@ -1,6 +1,6 @@
 # Nil
 
-**Windows x64 · C++17 · DeepSeek · v0.9.0 开发版**
+**Windows x64 · C++17 · DeepSeek · v0.9.1 开发版**
 
 Nil 是在项目目录里运行的终端编程助手。它能读改文件、调用 Git Bash、查询网页、派发子任务，把重复流程保存成独立的 Git 仓库。你可以在同一会话里测试、加载或回退自己写的 Skill。
 
@@ -38,6 +38,7 @@ ctest --test-dir build -C Release --output-on-failure
 3. 输入 `/model` 回车，用 ↑ / ↓ 选择 Flash 或 Pro，回车应用。输入 `/thinking` 回车，用同样的方式选择关闭、低、高或最高。当前选项已标出，Esc 取消。默认 Pro 和高。仍可直接用 `/model deepseek-flash` 或 `/thinking off`。
    - `/models` 查看本地模型能力。需要时输入 `/models refresh`，使用当前密钥向 DeepSeek 请求模型清单。启动时不联网刷新。
    - `/child-model`、`/child-thinking` 单独选择新子任务的模型和思考强度。`/usage` 看费用，`/cache` 看最近请求的工具加载方式与实际命中统计。
+   - 可选用 `/budget requests 20` 限制当前会话的模型调用次数。主、子任务共享，默认关闭。见[预算说明](docs/Usage.md#设置会话预算)。
 4. 输入任务。发给模型的对话、相关规则和工具结果将离开本机。联网搜索与抓取也会将查询或 URL 发送给 DeepSeek。仅在允许发送这些内容时使用。
 5. 用 `/session` 看当前会话，`/quit` 退出。下次在相同目录给启动命令加 `--continue`。更多参数见 `nil.exe --help`。
 

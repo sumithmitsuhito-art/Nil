@@ -162,6 +162,7 @@ constexpr Command commands[]={
     {L"/models",L"查看模型能力 · refresh 联网更新"},
     {L"/child-model",L"子任务模型"},{L"/child-thinking",L"子任务推理强度"},
     {L"/cache",L"前缀变化与缓存统计"},
+    {L"/budget",L"会话预算 · tokens / requests / web"},
     {L"/auth",L"加密保存 · temp 临时 · status 状态 · clear 清除"},{L"/permissions",L"查看信任 · trust / revoke"},
     {L"/usage",L"用量统计"},{L"/context",L"上下文"},{L"/compact",L"压缩上下文"},{L"/window",L"上下文窗口"},
     {L"/session",L"当前会话"},{L"/tree",L"会话树"},{L"/show",L"查看节点",true},{L"/fork",L"从节点分支"},
