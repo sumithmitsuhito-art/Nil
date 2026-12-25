@@ -70,10 +70,10 @@ struct Console {
         return !w.empty()||!cancelled;
     }
 };
-static const char* help=R"(Nil 0.9.1   Windows / DeepSeek Messages
+static const char* help=R"(Nil 0.9.2   Windows / DeepSeek Messages
 nil [--cwd DIR] [--safe] [--plain] [--trust] [--no-session | --continue | --resume [ID]] [任务]
 nil [-p | --json] [--trust] [--cwd DIR] 任务
-nil doctor | --version | --help
+nil doctor | --storage | --version | --help
 --trust 本次信任项目，允许工具与进程按当前用户权限工作。
 --plain 使用逐行交互，输入或输出重定向时自动启用。
 --safe 使用应急逐行界面，禁用模型工具、委派和 Skill 自动加载。--no-session 不保存对话，文件操作仍生效。
@@ -82,7 +82,8 @@ nil doctor | --version | --help
 /models 查看本地模型能力  /models refresh 联网更新 DeepSeek 清单
 /child-model [ID|auto]  /child-thinking [档位|auto]  选择后续子任务配置
 /budget 查看会话预算  /budget tokens|requests|web 数量  /budget reset|off
-/context  /prompt  /rules  /pwd  /reload  /permissions [trust|revoke]
+/storage 按目录查看本体数据用量
+/context 上下文明细  /prompt [full] 指令和工具预览  /rules [reset]  /pwd  /reload  /permissions [trust|revoke]
 /session  /new  /resume [ID]  /sessions [搜索词]  /view ID  /name 名称
 /tree [节点]  /show 节点  /fork [节点]  /clone  /fork-from ID
 /archive ID  /restore ID  /delete ID [confirm]  /export [confirm ]路径.md|路径.jsonl
@@ -160,8 +161,11 @@ int cli(int argc,wchar_t** argv){
     string first,id;
     for(int i=1;i<argc;++i){
         string a=fs::path(argv[i]).u8string();
+        if(a=="--storage"&&argc==2){
+            std::cout<<storageReport(c);return 0;
+        }
         if(a=="--help"||a=="--version"){
-            std::cout<<(a=="--help"?help:"Nil 0.9.1\n")<<(c.root/"data").u8string()<<"\n";return 0;
+            std::cout<<(a=="--help"?help:"Nil 0.9.2\n")<<(c.root/"data").u8string()<<"\n";return 0;
         }else if(a=="--cwd"&&i+1<argc)c.cwd=argv[++i];
         else if(a=="--plain")plain=true;
         else if(a=="--safe")c.safe=true;
@@ -194,7 +198,7 @@ int cli(int argc,wchar_t** argv){
     auth::Access credentials{c.root};
     auto warning=credentials.start(c.key);
     auto project=projectRoot(c.cwd).u8string();
-    c.state["project"]=project;c.state["temporary"]=temp;
+    c.state["boundRoot"]=c.state["project"]=project;c.state["temporary"]=temp;
     auto file=c.root/"data/config/trust.json";
     json grants=json::object();
     if(fs::exists(file))std::ifstream(file)>>grants;
@@ -321,6 +325,7 @@ int cli(int argc,wchar_t** argv){
                 auto cmd=line.substr(0,space),arg=space==string::npos?"":line.substr(space+1);
                 if(cmd=="/quit"||cmd=="/exit")break;
                 if(cmd=="/help")c.emit(help);
+                else if(cmd=="/storage")c.emit(storageReport(c));
                 else if(cmd=="/auth"){
                     if(arg=="clear")c.emit(credentials.clear(c.key));
                     else if(arg=="status")c.emit(credentials.status());
@@ -373,7 +378,7 @@ int cli(int argc,wchar_t** argv){
                     if(cmd=="/resume"&&arg.empty()){c.emit(sessions(c).dump(2)+"\n");continue;}
                     if(temp&&(cmd=="/resume"||cmd=="/fork-from"))throw runtime_error("临时会话不支持恢复");
                     auto next=c;
-                    next.state={{"project",project},{"temporary",temp},{"trusted",trusted}};
+                    next.state={{"project",project},{"boundRoot",project},{"temporary",temp},{"trusted",trusted}};
                     if(c.state.contains("agentPolicies"))next.state["agentPolicies"]=c.state["agentPolicies"];
                     fresh(next);
                     next.childModel=next.childEffort="auto";

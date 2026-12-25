@@ -15,7 +15,7 @@ struct ModelProfile {
     bool addition=false,inHistory=false,image=false;
     std::vector<string> levels={"low","high","max"};
 };
-struct Budget;
+class Budget;
 struct Context {
     std::shared_ptr<Budget> budget;
     fs::path root,cwd;
@@ -62,6 +62,7 @@ std::vector<string> effortOptions(const Context&,bool child=false);
 }
 namespace nil {
 void initData();
+string storageReport(const Context&);
 fs::path projectRoot(const fs::path& cwd);
 json webPost(Context&, const string& endpoint,const json& body);
 string agentMessages(Context&);

@@ -288,7 +288,8 @@ void storeModelCache(const string& body){
 namespace {
 // Query entries in batches. A directory is always opened without following
 // its last component, and is checked again before enumerating its children.
-void scanDirectory(const Path& path,vector<Path>& pending){
+struct StorageCount {uint64_t files=0,bytes=0;};
+void scanDirectory(const Path& path,vector<Path>& pending,StorageCount* count=nullptr){
     Handle dir(CreateFileW(path.c_str(),FILE_LIST_DIRECTORY|FILE_READ_ATTRIBUTES,
         FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,
         FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
@@ -308,6 +309,10 @@ void scanDirectory(const Path& path,vector<Path>& pending){
                     if(a==INVALID_FILE_ATTRIBUTES||!cacheAlias(link,a))
                         throw std::runtime_error("数据目录禁止链接 "+link.u8string());
                 }else if(a&FILE_ATTRIBUTE_DIRECTORY)pending.push_back(path/name);
+                else if(count){
+                    ++count->files;
+                    count->bytes+=uint64_t(item->EndOfFile.QuadPart);
+                }
             }
             if(!item->NextEntryOffset)break;
             item=reinterpret_cast<FILE_FULL_DIR_INFO*>(reinterpret_cast<unsigned char*>(item)+item->NextEntryOffset);
@@ -399,34 +404,69 @@ string asText(string s,const Path& p){
 bool enabled(const Context& c){return !c.safe&&c.state.value("trusted",true);}
 Path project(Context& c){return fs::u8path(c.state.at("project").get<string>());}
 string rules(Context& c,Path dir,bool initial=false){
-    vector<Path> dirs;
     auto root=project(c);
-    if(inside(dir,root)){
-        for(auto d=dir;;d=d.parent_path()){
-            dirs.push_back(d);if(same(d,root))break;
+    vector<Path> dirs{home()/"data"};
+    auto addChain=[&](const Path& leaf){
+        if(!inside(leaf,root))return;
+        vector<Path> chain;
+        for(auto p=leaf;;p=p.parent_path()){
+            chain.push_back(p);
+            if(same(p,root))break;
         }
-    }else dirs.push_back(dir);
-    dirs.push_back(home()/"data");
-    string all;json found=json::object();
-    for(auto it=dirs.rbegin();it!=dirs.rend();++it){
-        auto a=*it/"AGENTS.md",b=*it/"AGENT.md";
-        if(!fs::exists(a))a=b;
-        else if(fs::exists(b))all+="忽略同级 "+b.u8string()+"\n";
+        for(auto it=chain.rbegin();it!=chain.rend();++it)
+            if(std::none_of(dirs.begin(),dirs.end(),[&](const Path& d){return same(d,*it);}))dirs.push_back(*it);
+    };
+    addChain(dir);
+    if(initial&&c.state.contains("ruleScopes")){
+        for(auto& [path,unused]:c.state.at("ruleScopes").items()){
+            auto scope=fs::u8path(path);
+            require(inside(scope,root)&&same(fs::weakly_canonical(scope),scope),"规则目录已改变 "+path);
+            addChain(scope);
+        }
+    }
+    auto present=[](const Path& path){
+        auto attributes=GetFileAttributesW(path.c_str());
+        if(attributes==INVALID_FILE_ATTRIBUTES){
+            auto reason=GetLastError();
+            require(reason==ERROR_FILE_NOT_FOUND||reason==ERROR_PATH_NOT_FOUND,"无法检查规则 "+path.u8string());
+            return false;
+        }
+        return true;
+    };
+    string all,changes;
+    json hashes=json::object(),sources=json::array();
+    auto& known=c.state["ruleHashes"];
+    for(auto& folder:dirs){
+        auto plural=folder/"AGENTS.md",single=folder/"AGENT.md";
+        auto file=present(plural)?plural:single;
+        auto key=folder.u8string();
         string content;
-        if(fs::exists(a)){
-            require(inside(fs::canonical(a),*it),"规则路径越界 "+a.u8string());
-            content="\n["+a.u8string()+" 仅适用于该目录树]\n"+asText(load(a,65536),a)+"\n";
+        if(present(file)){
+            require(inside(fs::canonical(file),folder),"规则路径越界 "+file.u8string());
+            auto text=asText(load(file,65536),file);
+            if(!c.key.empty())for(size_t pos=0;(pos=text.find(c.key,pos))!=string::npos;pos+=3)
+                text.replace(pos,c.key.size(),"***");
+            bool conflict=file==plural&&present(single);
+            if(conflict)content+="忽略同级 "+single.u8string()+"\n";
+            content+="\n["+file.u8string()+" 仅适用于该目录树]\n"+text+"\n";
+            sources.push_back({{"file",file.u8string()},{"bytes",text.size()},{"conflict",conflict}});
             all+=content;
         }
-        found[it->u8string()]=version(content);
+        string hash=content.empty()?string():version(content);
+        hashes[key]=hash;
+        if(!initial&&(known.contains(key)?known.at(key)!=hash:!hash.empty())){
+            if(!same(folder,home()/"data")&&inside(folder,root))c.state["ruleScopes"][key]=true;
+            changes+=(content.empty()?key+"（已移除）":file.u8string())+"\n";
+        }
     }
-    auto& known=c.state["ruleHashes"];
-    bool changed=false;
-    for(auto& kv:found.items()){
-        if(known.contains(kv.key())?known[kv.key()]!=kv.value():kv.value()!=version(""))changed=true;
-        known[kv.key()]=kv.value();
+    // A failed call cannot acknowledge changed rules on behalf of the model.
+    // Only a new request boundary or an explicit local reload advances the baseline.
+    if(!initial&&!changes.empty())throw std::runtime_error("目标规则已变化，已暂停本次操作。下一轮请重新核对规则后再执行。\n"+changes);
+    if(initial){
+        known=std::move(hashes);
+        c.state["ruleSources"]=std::move(sources);
     }
-    require(initial||!changed,"请按目标规则重新规划，再重试\n"+all);return all;
+    return all;
 }
 int number(const json& a,string key,int fallback,int lo=0,int hi=INT_MAX){
     if(!a.contains(key))return fallback;
@@ -568,7 +608,15 @@ string agentVersion(const Path& file){
     return version(load(file));
 }
 void initRuntime(Context&c){
-    c.cwd=fs::canonical(c.cwd);if(!c.child||!c.state.contains("project"))c.state["project"]=projectRoot(c.cwd).u8string();
+    auto cwd=fs::canonical(c.cwd);
+    if(!c.child||!c.state.contains("project")){
+        auto root=projectRoot(cwd);
+        if(c.state.contains("boundRoot"))
+            require(same(cwd,c.cwd)&&same(root,fs::u8path(c.state.at("boundRoot").get<string>())),
+                    "启动目录或项目根已变化，请重启 Nil 重新确认项目");
+        c.state["project"]=root.u8string();
+    }
+    c.cwd=cwd;
     c.rules=enabled(c)?rules(c,c.cwd,true):"";
 }
 
@@ -866,6 +914,44 @@ json runtimeCall(Context&c,const string&name,const json&a){
     require(name=="websearch"||name=="webfetch","未知工作工具");
     return web(c,name,a);
 }
+string storageReport(const Context& c){
+    const auto root=home()/"data";
+    if(GetFileAttributesW(root.c_str())==INVALID_FILE_ATTRIBUTES&&GetLastError()==ERROR_FILE_NOT_FOUND)
+        return "数据根 "+root.u8string()+" 尚未创建。\n";
+    std::map<string,StorageCount> totals;
+    vector<Path> dirs;
+    scanDirectory(root,dirs,&totals["其他"]);
+    static const std::map<string,string> categories={
+        {"config","配置"},{"credentials","凭据"},{"sessions","会话"},{"skills","Skill 仓库及索引"},
+        {"versions","版本快照"},{"drafts","候选草稿"},{"jobs","任务"},{"shell","Shell 环境"},
+        {"tmp","临时目录"},{"logs","日志"},{"cache","缓存"},{"projects","项目映射"}};
+    for(auto& dir:dirs){
+        auto it=categories.find(dir.filename().u8string());
+        auto& count=totals[it==categories.end()?"其他":it->first+" · "+it->second];
+        vector<Path> stack{dir};
+        while(!stack.empty()){
+            if(*c.cancel)throw std::runtime_error("已中止");
+            auto next=std::move(stack.back());stack.pop_back();
+            scanDirectory(next,stack,&count);
+        }
+    }
+    auto format=[](const StorageCount& count){
+        auto size=std::to_string(count.bytes)+" B";
+        if(count.bytes>=1048576){
+            auto tenths=count.bytes/1048576*10+(count.bytes%1048576)*10/1048576;
+            size=std::to_string(tenths/10)+"."+std::to_string(tenths%10)+" MiB ("+size+")";
+        }
+        return std::to_string(count.files)+" 个文件 · "+size;
+    };
+    string report="数据根 "+root.u8string()+"\n";
+    StorageCount all;
+    for(auto& [label,count]:totals){
+        if(!count.files)continue;
+        report+=label+" · "+format(count)+"\n";
+        all.bytes+=count.bytes;all.files+=count.files;
+    }
+    return report+"合计 "+format(all)+"（逻辑大小，未含 Git 运行时）\n仅统计目录项，不读取文件正文或清理数据。\n";
+}
 bool runtimeCommand(Context&c,const string&line){
     std::istringstream is(line);string cmd,action,id;
     is>>cmd;
@@ -877,6 +963,7 @@ bool runtimeCommand(Context&c,const string&line){
     require(enabled(c)&&!c.child,"工作工具未启用");
     is>>action;
     if(cmd=="/rules"||cmd=="/reload"){
+        if(cmd=="/rules"&&action=="reset")c.state.erase("ruleScopes");
         if(action=="init"&&!fs::exists(c.cwd/"AGENT.md")&&!fs::exists(c.cwd/"AGENTS.md"))
             files(c,"write",{{"path","AGENTS.md"},{"content","# 项目规则\n"}});
         initRuntime(c);c.emit(c.rules+"\n");return true;

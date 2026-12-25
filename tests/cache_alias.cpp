@@ -53,13 +53,28 @@ int wmain(int argc,wchar_t** argv) try {
     }
     auto startup=[&](bool allowed){
         auto cmd=(app/"nil.exe").u8string();
-        for(auto& args:std::vector<std::vector<string>>{{cmd},{cmd,"--plain","--no-session"},{cmd,"doctor"}}){
+        for(auto& args:std::vector<std::vector<string>>{{cmd},{cmd,"--plain","--no-session"},{cmd,"doctor"},{cmd,"--storage"}}){
             auto r=process(base,args,"/quit\n",5000);
             if(r.code!=int(!allowed)||(!allowed&&r.err.find("数据目录禁止链接")==string::npos))
                 throw std::runtime_error(args.back()+" exit "+std::to_string(r.code)+" "+r.out+r.err);
         }
     };
     junction(alias,ie);
+    fs::create_directories(app/"data/sessions");
+    {
+        auto file=app/"data/sessions/private-example.txt";
+        HANDLE f=CreateFileW(file.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+        DWORD written=0;
+        if(f==INVALID_HANDLE_VALUE||!WriteFile(f,"private-body",12,&written,nullptr))throw std::runtime_error("fixture");
+        // NTFS publishes the final directory-entry size on last writer close.
+        CloseHandle(f);
+        f=CreateFileW(file.c_str(),GENERIC_READ,0,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+        if(f==INVALID_HANDLE_VALUE)throw std::runtime_error("exclusive fixture");
+        auto result=process(base,{(app/"nil.exe").u8string(),"--storage"},"",5000);
+        CloseHandle(f);
+        if(result.code||result.out.find("12 B")==string::npos||result.out.find("private-")!=string::npos||
+           fs::exists(app/"data/config"))throw std::runtime_error("storage should read metadata only");
+    }
     startup(true);
     fs::remove(ie);
     startup(false); // dangling

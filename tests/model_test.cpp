@@ -222,8 +222,73 @@ static void budgetTest(){
     denied([&]{webPost(c,"/v1/tools/search",json::object());});
     expect(ledger->snapshot()["web"]["used"]==0);
 }
+static void rulesTest(){
+    initData();
+    Context c;
+    c.session="rules-"+std::to_string(GetTickCount64());
+    c.root=fs::current_path()/c.session;
+    expect(fs::create_directory(c.root));
+    auto root=c.root/"work";
+    c.cwd=root/"src";
+    auto child=c.cwd/fs::u8path("测试目录");
+    fs::create_directories(child);
+    fs::create_directories(root/".git");
+    c.state={{"trusted",true},{"temporary",true}};
+    c.model="offline";c.thinking="high";
+    c.key="test-only-value";
+    string output;
+    c.emit=[&](string s){output+=s;};
+    std::ofstream(root/"AGENT.md")<<"ignored instructions";
+    std::ofstream(root/"AGENTS.md")<<"root instructions";
+    std::ofstream(c.cwd/"AGENT.md")<<"source instructions";
+    std::ofstream(child/"AGENTS.md")<<"nested instructions\n"<<c.key;
+    initRuntime(c);initSkills(c);
+    expect(c.state.at("project")==root.u8string()&&c.cwd==root/"src");
+    expect(c.rules.find("root instructions")<c.rules.find("source instructions"));
+    expect(c.rules.find("ignored instructions")==string::npos&&c.rules.find("nested instructions")==string::npos);
+    auto write=[&](string file,bool ok){
+        bool success=false;
+        try{
+            runtimeCall(c,"write",{{"path","测试目录/"+file},{"content","body"}});
+            success=true;
+        }catch(const std::exception& ex){
+            if(ok)throw;
+            expect(string(ex.what()).find("AGENTS.md")!=string::npos);
+        }
+        expect(success==ok&&fs::exists(child/file)==ok);
+    };
+    write("blocked",false);write("same-batch",false);
+    conversationCommand(c,"/context","");
+    expect(output.find("工具 8 个")!=string::npos&&output.find("已忽略同目录")!=string::npos);
+    expect(output.find("source instructions")==string::npos&&output.find("input_schema")==string::npos);
+    output.clear();
+    conversationCommand(c,"/prompt","full");
+    expect(output.find("input_schema")!=string::npos&&output.find("nested instructions")!=string::npos);
+    expect(output.find(c.key)==string::npos&&history.id==0&&history.prefix.model.empty());
+    write("preview-not-approval",false);
+    initRuntime(c);
+    expect(c.rules.find("nested instructions")!=string::npos&&c.rules.find(c.key)==string::npos);
+    write("approved",true);
+    std::ofstream(child/"AGENTS.md")<<"updated instructions";
+    write("changed",false);write("twice",false);
+    initRuntime(c);write("updated",true);
+    runtimeCommand(c,"/rules reset");
+    expect(c.rules.find("updated instructions")==string::npos);
+    write("recheck",false);
+    c.state["boundRoot"]=root.u8string();
+    fs::create_directory(c.cwd/".git");
+    bool refused=false;
+    try{initRuntime(c);}catch(const std::exception&){refused=true;}
+    expect(refused);
+    c.state.erase("boundRoot");c.state.erase("ruleScopes");
+    c.safe=true;output.clear();
+    conversationCommand(c,"/prompt","full");
+    expect(output.find("工具 0 个")!=string::npos&&output.find("root instructions")==string::npos);
+    shutdownSkills(c);
+}
 int wmain(int argc,wchar_t** argv){
     try{
+        if(argc>1&&std::wstring(argv[1])==L"--rules"){rulesTest();return 0;}
         if(argc>1&&std::wstring(argv[1])==L"--budget"){budgetTest();return 0;}
         if(argc>1&&std::wstring(argv[1])==L"--models"){modelTest();return 0;}
         if(argc>1){meterTest();return 0;}

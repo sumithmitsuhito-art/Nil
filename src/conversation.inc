@@ -467,6 +467,66 @@ static string transcript(Context& c,const Conversation& h,bool md){
     }
     return out;
 }
+static void contextPreview(Context& current,bool prompt,const string& arg){
+    if(!arg.empty()&&arg!="full")throw runtime_error("/context 或 /prompt [full]");
+    // A preview must not acknowledge a changed rule or publish a prefix.
+    auto c=current;
+    initRuntime(c);
+    auto tools=catalog(c);
+    auto core=corePrompt(c,tools);
+    auto skills=c.state.value("trusted",false)?skillText(c):SkillText{};
+    auto plan=history.prefix;
+    plan.prepare(c,core,skills,tools,versions(c),history.messages);
+    auto estimate=[&](const json& j){return history.estimate(j);};
+    int hist=estimate(history.messages),toolCost=estimate(plan.tools);
+    int base=estimate(plan.system),added=int(plan.extraBytes*history.rate);
+    int used=hist+toolCost+base+added+128,window=history.effective(c);
+    auto model=profile(c);
+    int room=std::max(0,window-used-8192);
+    string report="上下文 · "+c.model+" · 估算 "+std::to_string(used)+" / "+std::to_string(window)+
+        " tokens · "+fixedNumber(100.*used/window,1)+"%\n";
+    report+="历史 "+std::to_string(hist)+"（"+std::to_string(history.messages.size())+" 条） · 系统 "+
+        std::to_string(base)+" · 工具 "+std::to_string(toolCost)+" · 追加 "+std::to_string(added)+" · 封装预留 128\n";
+    report+="工具结果预留 8192 · 输出可用约 "+std::to_string(std::min(model.output,room))+
+            " tokens（未扣预算，未含下一条输入）"+(room<8192?" · 下次请求需尝试压缩":"")+"\n";
+    auto& prior=history.prefix;
+    report+="前缀 · "+plan.reason+" · 工具 "+std::to_string(tools.size())+" 个\n";
+    std::map<string,json> previous;
+    for(auto t:prior.tools){
+        t.erase("defer_loading");
+        previous[t.at("name").get<string>()]=std::move(t);
+    }
+    for(auto& t:tools){
+        string name=t.at("name");
+        auto it=previous.find(name);
+        string delta=prior.model.empty()?"":it==previous.end()?"+":it->second!=t?"~":"";
+        report+="  "+delta+name+" ("+std::to_string(estimate(t))+")";
+        previous.erase(name);
+    }
+    for(auto& [id,value]:previous)report+="  -"+id;
+    report+="\n";
+    if(!prior.model.empty())report+="+ 新增，~ 定义变化，- 撤下。比较上次主对话请求。\n";
+    if(c.state.value("trusted",false)&&!c.safe){
+        for(auto& source:c.state.at("ruleSources"))
+            report+="规则 "+source.at("file").get<string>()+" · "+source.at("bytes").dump()+" 字节"+
+                (source.at("conflict")==true?"（已忽略同目录 AGENT.md）":"")+"\n";
+        if(!c.rules.empty())report+="规则合计约 "+std::to_string(estimate(c.rules))+" tokens\n";
+        int directory=0;
+        for(auto& [id,text]:skills.instructions){
+            if(id.front()=='#'){directory+=estimate(text);continue;}
+            report+="Skill "+id+" · 约 "+std::to_string(estimate(text))+" tokens\n";
+        }
+        if(directory)report+="P1 目录约 "+std::to_string(directory)+" tokens\n";
+    }
+    if(prompt||arg=="full"){
+        report+="\n有效系统指令与 Skill（合并预览）\n"+scrub(c,core+skills.full())+"\n";
+        if(arg=="full"){
+            maskFields(tools);
+            report+="\n有效工具定义\n"+scrub(c,tools.dump(2))+"\n";
+        }
+    }
+    current.emit(redact(report,current.key));
+}
 void conversationCommand(Context& c,string command,string arg){
     activate(c);
     if(command=="/sessions")c.emit(sessions(c,arg).dump(2)+"\n");
@@ -540,10 +600,10 @@ void conversationCommand(Context& c,string command,string arg){
             history.select(c,nodeId(arg));history.recover(c);
             history.save(c,{{"event","branch"}});
             c.state.erase("readVersions");
+            c.state.erase("ruleScopes");c.state.erase("ruleHashes");
         }
         for(auto& [i,e]:history.tree)c.emit(std::to_string(i)+" ← "+std::to_string(e.at("parent").get<int>())+" "+clean(preview(e).substr(0,100))+"\n");
     }else if(command=="/context"||command=="/prompt"){
-        auto tools=catalog(c);
-        c.emit(redact(systemPrompt(c,tools)+"\n"+tools.dump(2)+"\n历史估算 "+std::to_string(history.estimate(history.messages))+" tokens\n",c.key));
+        contextPreview(c,command=="/prompt",arg);
     }else history.save(c,{{"event",command}});
 }
