@@ -26,7 +26,7 @@ struct HttpHandle {
     HttpHandle(const HttpHandle&)=delete;
 };
 struct Connection {
-    HttpHandle session{WinHttpOpen(L"Nil/0.8.0",WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,nullptr,nullptr,WINHTTP_FLAG_ASYNC)};
+    HttpHandle session{WinHttpOpen(L"Nil/0.9.0",WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,nullptr,nullptr,WINHTTP_FLAG_ASYNC)};
     HttpHandle host{WinHttpConnect(session.h,L"api.deepseek.com",443,0)};
 };
 
@@ -83,12 +83,13 @@ struct Transfer {
     }
 };
 
-static void post(Context& c,const string& path,const json& payload,std::function<void(string)> receive){
+static void post(Context& c,const string& path,const json& payload,std::function<void(string)> receive,size_t* sentBytes=nullptr){
     if(c.key.empty()||c.key.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ._-")!=string::npos)
         throw runtime_error("请先 /auth 输入有效的 DeepSeek API Key");
     thread_local Connection pool;
     bool list=path=="/models";
     auto body=list?string():payload.dump();
+    if(sentBytes)*sentBytes=body.size();
     if(body.size()>32*1024*1024) throw runtime_error("请求过大，请 /compact");
     string header="Content-Type: application/json\r\nAuthorization: Bearer "+c.key+"\r\n";
     if(path=="/anthropic/v1/messages") header+="anthropic-version: 2023-06-01\r\nAccept: text/event-stream\r\n";
@@ -154,6 +155,7 @@ struct Stream {
     bool started=false,open=false,done=false,invalidTool=false,finalUsage=false;
     steady_clock::time_point begin=steady_clock::now();
     double firstBlock=-1.;
+    size_t sentBytes=0;
     std::time_t requested=std::time(nullptr);
     std::set<string> ids;
     static void require(bool ok){if(!ok) throw runtime_error("DeepSeek 流不完整或格式错误，未执行工具");}
@@ -310,7 +312,7 @@ fs::path sessionPath(const Context& c){
 using Transport=std::function<void(const json&,Stream&)>;
 static Transport live(Context& c){
     return [&](const json& body,Stream& stream){
-        post(c,"/anthropic/v1/messages",body,[&](string chunk){stream.feed(chunk);});
+        post(c,"/anthropic/v1/messages",body,[&](string chunk){stream.feed(chunk);},&stream.sentBytes);
     };
 }
 #include "usage.inc"
@@ -371,7 +373,7 @@ static string loop(Context& c,const string& prompt,Transport transport){
             history.request(c,body,stream,transport,false);
         }
         if(auto actual=measuredInput(stream.usage);actual>0)
-            history.rate=std::clamp(1.1*actual/body.dump().size(),0.28,1.0);
+            history.rate=std::clamp(1.1*actual/(stream.sentBytes?stream.sentBytes:body.dump().size()),0.28,1.0);
         history.save(c,{{"messages",json::array({json{{"role","assistant"},{"content",stream.blocks}}})},
             {"usage",stream.usage},{"max_tokens",body.at("max_tokens")},{"stop_reason",stream.reason},{"journal",true}});
         if(stream.ids.empty())return stream.text;

@@ -18,7 +18,37 @@ W transcript(const Frame& f){
     for(auto& row:f.rows)all+=plain(row)+L"\n";
     return all;
 }
-int main(){
+static int frames(){
+    using namespace std::chrono;
+    auto bench=[](const char* name,auto frame){
+        vector<double> samples;
+        for(int i=0;i<550;i++){
+            auto start=steady_clock::now();
+            auto f=frame(i);
+            double elapsed=duration<double,std::milli>(steady_clock::now()-start).count();
+            if(f.rows.size()!=32)throw std::runtime_error("invalid frame");
+            if(i>=50)samples.push_back(elapsed);
+        }
+        std::sort(samples.begin(),samples.end());
+        std::cout<<name<<" n=500 p50="<<samples[249]<<" ms p95="<<samples[474]<<" ms\n";
+    };
+    View v;v.waiting=true;
+    for(int i=0;i<17000;i++)v.log.add("assistant",L"中文输出与 **Markdown** 示例\n");
+    v.log.add("assistant",W(128000,L'长'));
+    v.draft.set(W(3000,L'文'));
+    bench("edit after long response",[&](int i){
+        if(i%2)v.key(VK_BACK,8);else v.paste(L"字");
+        return v.draw(112,32);
+    });
+    v.log.add("assistant",L"\n");
+    bench("stream Chinese markdown",[&](int i){
+        v.log.add("assistant",i%16==15?L"\n":L"**新内容** ");
+        return v.draw(112,32);
+    });
+    return 0;
+}
+int main(int argc,char** argv){
+    if(argc==2&&string(argv[1])=="--frames")return frames();
     {
         View v;
         auto& panel=v.skillsPanel;

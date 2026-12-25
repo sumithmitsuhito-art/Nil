@@ -105,6 +105,18 @@ struct Conversation {
     double rate=0.5;
     json checkpoints=json::object();string running;
     json messages=json::array();
+    // Journal messages are append-only until a branch change or snapshot.
+    // Track serialized bytes independently of the adaptive token estimate.
+    mutable size_t measuredCount=0,measuredBytes=2;
+    size_t messageBytes()const{
+        for(;measuredCount<messages.size();++measuredCount)
+            measuredBytes+=messages[measuredCount].dump().size()+(measuredCount!=0);
+        return measuredBytes;
+    }
+    void replaceMessages(json value){
+        messages=std::move(value);
+        measuredCount=0;measuredBytes=2;prefix={};
+    }
     int id=0,parent=0;
     bool needsNewline=false;
     std::map<int,json> tree;
@@ -122,7 +134,7 @@ struct Conversation {
         if(e.contains("finished")){checkpoints[running]=e.at("finished");running.clear();}
         if(e.contains("messages")){checkpoints.clear();running.clear();}
         if(e.contains("messages"))for(auto& m:e["messages"])messages.push_back(m);
-        if(e.contains("snapshot")){messages=e.at("snapshot");prefix={};}
+        if(e.contains("snapshot"))replaceMessages(e.at("snapshot"));
         c.model=e.at("model");
         c.thinking=e.at("thinking");
         c.childModel=e.value("childModel","auto");
@@ -138,7 +150,7 @@ struct Conversation {
             if(p>=target)throw runtime_error("会话树损坏");
             target=p;
         }
-        prefix={};messages=json::array();parent=0;running.clear();checkpoints.clear();
+        replaceMessages(json::array());parent=0;running.clear();checkpoints.clear();
         customWindow=false;window=modelContext;
         for(auto it=path.rbegin();it!=path.rend();++it)apply(c,tree.at(*it));
     }
@@ -212,7 +224,10 @@ struct Conversation {
         c.emit("上次工具执行中断，结果未知，已标记；请检查现场。\n");
     }
 
-    int estimate(const json& j)const{return int(j.dump().size()*rate)+1;}
+    int estimate(const json& j)const{
+        auto size=&j==&messages?messageBytes():j.dump().size();
+        return int(std::min(size*rate,double(INT_MAX/4)))+1;
+    }
     int effective(const Context& c)const{
         int cap=profile(c).window;
         return customWindow?std::min(window,cap):cap;

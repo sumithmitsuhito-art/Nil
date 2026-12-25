@@ -179,6 +179,7 @@ struct Log {
     vector<W> cache;
     int cols=0,anchor=-1,page=1;
     size_t cached=0,units=0,turn=0;
+    bool changed=true;
     bool thinking=true,details=true;
     bool compact=false;
     W userLabel=L"你",assistantLabel=L"Nil",toolLabel=L"工具";
@@ -188,6 +189,7 @@ struct Log {
     }
     void add(const string& role,const W& text){
         if(text.empty())return;
+        changed=true;
         if(lines.empty()||lines.back().role!=role||role=="user"||role=="tool_start"){
             if(!lines.empty()&&lines.back().text.empty())lines.pop_back();
             if(role=="user")turn=lines.size();
@@ -215,6 +217,8 @@ struct Log {
     }
     // Cache complete logical lines. Only the unfinished tail changes while streaming.
     void layout(int w){
+        if(!changed&&w==cols)return;
+        invalidateTail();
         size_t pinned=lines.size();
         if(w!=cols){
             // Preserve the logical line under the viewport when folding or resizing.
@@ -232,6 +236,7 @@ struct Log {
             render(l,pad,i+1<lines.size());
             if(i+1<lines.size()){cached=i+1;fixed=cache.size();}
         }
+        changed=false;
     }
     void render(const Line& l,int pad,bool complete){
         const auto& role=l.role;
@@ -267,7 +272,7 @@ struct Log {
         for(auto r:wrap(l.text,max(2,cols-pad-1)))cache.push_back(prefix+l.text.substr(r.begin,r.end-r.begin));
     }
     size_t fixed=0;
-    void invalidateTail(){cache.resize(cached?fixed:0);}
+    void invalidateTail(){changed=true;cache.resize(cached?fixed:0);}
     void scroll(int amount){
         int end=max(0,int(cache.size())-page);
         anchor=max(0,(anchor<0?end:anchor)+amount);

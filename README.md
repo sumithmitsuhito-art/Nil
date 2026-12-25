@@ -1,6 +1,6 @@
 # Nil
 
-**Windows x64 · C++17 · DeepSeek · v0.8.0 开发版**
+**Windows x64 · C++17 · DeepSeek · v0.9.0 开发版**
 
 Nil 是在项目目录里运行的终端编程助手。它能读改文件、调用 Git Bash、查询网页、派发子任务，把重复流程保存成独立的 Git 仓库。你可以在同一会话里测试、加载或回退自己写的 Skill。
 
@@ -61,6 +61,8 @@ ctest --test-dir build -C Release --output-on-failure
 
 | 文档 | 适合什么情况 |
 |---|---|
+| [性能与复测](docs/Performance.md) | 启动、备用 Skill、历史、输入与空闲开销 |
+| [模型协议](docs/DeepSeek.md) | 能力清单、增量加载、计量及离线验证 |
 | [使用手册](docs/Usage.md) | 快捷键、密钥、会话、后台任务、子 Agent、计费和 Skill 管理 |
 | [AGENTS.md](AGENTS.md) | 新对话接手、产品取舍、开发约束和下一步 |
 | [开发与测试](CONTRIBUTING.md) | 目录布局、编译、测试、更新本地运行副本 |

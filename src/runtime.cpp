@@ -10,6 +10,7 @@
 #include <thread>
 #include <sstream>
 #include <algorithm>
+#include <future>
 #pragma comment(lib, "bcrypt")
 namespace nil {
 bool busyPath(Context&,const fs::path&);
@@ -284,6 +285,61 @@ void storeModelCache(const string& body){
     require(body.size()<=262144,"模型清单过大");
     publish(data("cache/models.json"),body);
 }
+namespace {
+// Query entries in batches. A directory is always opened without following
+// its last component, and is checked again before enumerating its children.
+void scanDirectory(const Path& path,vector<Path>& pending){
+    Handle dir(CreateFileW(path.c_str(),FILE_LIST_DIRECTORY|FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
+    FILE_ATTRIBUTE_TAG_INFO tag{};
+    if(dir.h==INVALID_HANDLE_VALUE||!GetFileInformationByHandleEx(dir,FileAttributeTagInfo,&tag,sizeof(tag)))
+        throw std::runtime_error("无法检查数据目录 "+path.u8string());
+    if(tag.FileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)
+        throw std::runtime_error("数据目录禁止链接 "+path.u8string());
+    alignas(FILE_FULL_DIR_INFO) unsigned char buffer[16384];
+    while(GetFileInformationByHandleEx(dir,FileFullDirectoryInfo,buffer,sizeof(buffer))){
+        for(auto* item=reinterpret_cast<FILE_FULL_DIR_INFO*>(buffer);;){
+            std::wstring_view name(item->FileName,item->FileNameLength/sizeof(wchar_t));
+            DWORD a=item->FileAttributes;
+            if(name!=L"."&&name!=L".."){
+                if(a&FILE_ATTRIBUTE_REPARSE_POINT){
+                    auto link=path/name;
+                    if(a==INVALID_FILE_ATTRIBUTES||!cacheAlias(link,a))
+                        throw std::runtime_error("数据目录禁止链接 "+link.u8string());
+                }else if(a&FILE_ATTRIBUTE_DIRECTORY)pending.push_back(path/name);
+            }
+            if(!item->NextEntryOffset)break;
+            item=reinterpret_cast<FILE_FULL_DIR_INFO*>(reinterpret_cast<unsigned char*>(item)+item->NextEntryOffset);
+        }
+    }
+    if(GetLastError()!=ERROR_NO_MORE_FILES)throw std::runtime_error("数据目录读取不完整 "+path.u8string());
+}
+void scanData(const Path& root){
+    vector<Path> pending{root};
+    while(!pending.empty()&&pending.size()<64){
+        auto dir=std::move(pending.back());pending.pop_back();
+        scanDirectory(dir,pending);
+    }
+    if(pending.empty())return;
+    std::atomic_size_t index{0};
+    auto worker=[&]{
+        vector<Path> local;
+        for(size_t n;(n=index.fetch_add(1))<pending.size();){
+            scanDirectory(pending[n],local);
+            while(!local.empty()){
+                auto dir=std::move(local.back());local.pop_back();
+                scanDirectory(dir,local);
+            }
+        }
+    };
+    vector<std::future<void>> pool;
+    auto threads=std::clamp(std::thread::hardware_concurrency(),2u,pending.size()>512?8u:4u);
+    for(unsigned i=1;i<threads;++i)pool.push_back(std::async(std::launch::async,worker));
+    worker();
+    for(auto& job:pool)job.get();
+}
+}
 void initData(){
     auto root=home()/"data";
     // Check each parent before resolving or creating anything below it.
@@ -296,14 +352,7 @@ void initData(){
     ensureDirectory(root);
     for(auto dir:{"config","credentials","projects","sessions","skills","versions","jobs","shell","logs","cache","tmp"})
         ensureDirectory(root/dir);
-    for(fs::recursive_directory_iterator it(root),end;it!=end;++it){
-        auto& path=it->path();
-        auto a=GetFileAttributesW(path.c_str());
-        if(!(a&FILE_ATTRIBUTE_REPARSE_POINT))continue;
-        it.disable_recursion_pending();
-        if(a==INVALID_FILE_ATTRIBUTES||!cacheAlias(path,a))
-            throw std::runtime_error("数据目录禁止链接 "+path.u8string());
-    }
+    scanData(root);
     publish(data("tmp/write-check"),"ok");
 }
 ProcResult managedProcess(const Path& cwd,const vector<string>& args,string input,int timeoutMs,const std::atomic_bool* cancel){

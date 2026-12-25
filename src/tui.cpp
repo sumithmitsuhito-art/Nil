@@ -718,7 +718,7 @@ struct View {
         log.page=bar-popup-1;
         f.historyEnd=bar-popup;f.statusStart=bar;f.inputStart=edit;
         skin.style(log);
-        log.invalidateTail();log.layout(w);
+        log.layout(w);
         int end=max(0,int(log.cache.size())-log.page);
         int top=log.anchor<0?end:min(log.anchor,end);
         for(int n=0;n<log.page&&top+n<int(log.cache.size());++n)f.rows[1+n]=log.cache[top+n];
@@ -902,7 +902,7 @@ struct Tui::Impl:screen::View {
         dirty=true;
         if(wake)SetEvent(wake);
     }
-    std::thread worker;
+    std::thread worker,historyReader;
     explicit Impl(std::function<void()> fn){
         cancel=std::move(fn);
         if(term.active)worker=std::thread([this]{
@@ -913,6 +913,7 @@ struct Tui::Impl:screen::View {
     ~Impl(){
         {std::lock_guard lock(mu);stop=true;repaint();ready.notify_all();}
         if(worker.joinable())worker.join();
+        if(historyReader.joinable())historyReader.join();
         if(wake)CloseHandle(wake);
     }
     void loop(){
@@ -1020,14 +1021,31 @@ void Tui::onViewFailure(std::function<void(const std::string&,const std::string&
     std::lock_guard lock(p->mu);
     p->onFailure=std::move(fn);
 }
-void Tui::sources(Paths paths,std::vector<std::string> history,Remember remember){
+void Tui::sources(Paths paths,std::function<std::vector<std::string>()> history,Remember remember){
     std::lock_guard lock(p->mu);
     p->paths=std::move(paths);p->remember=std::move(remember);
-    for(auto& line:history)if(!line.empty()&&!authPrefix(line)&&(!p->remember||p->remember(line)))
-        p->history.push_back(screen::wide(line));
-    if(p->history.size()>200)p->history.erase(p->history.begin(),p->history.end()-200);
-    if(p->picker.empty())p->refresh();
-    p->repaint();
+    // Load older entries without holding the input lock. Anything typed while
+    // loading stays at the recent end, including a partially browsed draft.
+    if(!history||p->historyReader.joinable())return;
+    p->historyReader=std::thread([self=p.get(),history=std::move(history)]{
+        try{
+            std::vector<std::wstring> prior;
+            for(auto& line:history())if(!line.empty()&&!authPrefix(line)&&(!self->remember||self->remember(line)))
+                prior.push_back(screen::wide(line));
+            if(prior.empty())return;
+            std::lock_guard guard(self->mu);
+            if(self->stop||self->history.size()>=200)return;
+            auto n=std::min(prior.size(),200-self->history.size());
+            self->history.insert(self->history.begin(),std::make_move_iterator(prior.end()-n),
+                                 std::make_move_iterator(prior.end()));
+            if(self->searching){
+                int old=self->choice;
+                self->refresh();
+                if(old>=0&&old<int(self->matches.size()))self->choice=old;
+                self->repaint();
+            }
+        }catch(const std::exception&){/* History suggestions are optional. */}
+    });
 }
 void Tui::update(const TuiStatus& state){
     std::lock_guard lock(p->mu);p->state=state;p->repaint();

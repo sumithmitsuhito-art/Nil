@@ -163,6 +163,7 @@ bool rulesFor(const fs::path& dir,size_t offset,vector<Rule>& rules){
 }
 using Index=vector<std::pair<string,string>>;
 struct Scan {
+    fs::path installation;
     Index index;
     vector<Rule> rules;
     vector<wstring> parts;
@@ -179,6 +180,7 @@ struct Scan {
     }
     void walk(const fs::path& dir,const string& prefix){
         if(!ordinary(dir)||parts.size()>48||!rulesFor(dir,parts.size(),rules))return;
+        bool atInstall=!installation.empty()&&!_wcsicmp(dir.c_str(),installation.c_str());
         std::error_code ec;
         for(fs::directory_iterator it(dir,ec),last;!ec&&it!=last;it.increment(ec)){
             if(++visited>30000||index.size()>=16000||Clock::now()>end)return;
@@ -187,6 +189,7 @@ struct Scan {
             if(attr==INVALID_FILE_ATTRIBUTES||(attr&FILE_ATTRIBUTE_REPARSE_POINT))continue;
             bool directory=attr&FILE_ATTRIBUTE_DIRECTORY;
             auto name=path.filename().u8string();
+            if(atInstall&&directory&&(fold(name)=="data"||fold(name)=="runtime"))continue;
             if(prefix.size()+name.size()>1024)continue;
             parts.push_back(fs::u8path(fold(name)).wstring());
             if(!ignored(directory)){
@@ -215,18 +218,20 @@ struct Scan {
     }
 };
 struct Paths {
+    fs::path installation;
     std::mutex mutex;
     std::future<Index> pending;
     Index current;
     Clock::time_point refresh{};
     void update(fs::path cwd,fs::path project){
         refresh=Clock::now()+std::chrono::seconds(20);
-        pending=std::async(std::launch::async,[=]{return Scan{}.run(project,cwd);});
+        pending=std::async(std::launch::async,[cwd,project,app=installation]{return Scan{app}.run(project,cwd);});
     }
 };
 }
-PathSource pathSource(const fs::path& cwd,const fs::path& project){
+PathSource pathSource(const fs::path& cwd,const fs::path& project,fs::path installation){
     auto state=std::make_shared<Paths>();
+    state->installation=std::move(installation);
     state->update(cwd,project);
     return [=](const string& input){
         vector<string> hits;

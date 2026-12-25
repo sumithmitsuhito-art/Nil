@@ -44,7 +44,9 @@ ctest --test-dir build -C Release --output-on-failure
 | 主子任务与 Skill | `agents`、`skills`、`skill_loop` | 冲突、禁用、预算、版本失败回退，下一轮与新会话复用 |
 | 界面与检索 | `tui`、`workflow`、`richtext` | 实际控制台中文输入、滚动、粘贴、退出与窗口变化 |
 
-v0.8 默认注册 13 项。配置时追加 `-DNIL_UI_EXAMPLE=ON` 并重新构建，启用第 14 项 `console_ui`。在 build 目录运行 `.\Release\nil_console_test.exe (Resolve-Path .\Release\nil.exe).Path --bench` 可测量伪终端回显。历史测试 `runtime_test.cpp` 单独运行。模型回放只验证协议与本地逻辑，不能说明远端响应质量或实际费用。
+v0.9 默认注册 13 项。配置时追加 `-DNIL_UI_EXAMPLE=ON` 并重新构建，启用第 14 项 `console_ui`。在 build 目录运行 `.\Release\nil_console_test.exe (Resolve-Path .\Release\nil.exe).Path --bench` 可测量伪终端回显。历史测试 `runtime_test.cpp` 单独运行。模型回放只验证协议与本地逻辑，不能说明远端响应质量或实际费用。
+
+[性能测量说明](docs/Performance.md)列出 `--workload`、`--frames` 和 `--idle` 的测量边界及复现命令。始终从隔离构建目录运行这些测试。
 
 ### 手动回归
 

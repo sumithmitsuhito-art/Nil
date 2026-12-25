@@ -42,7 +42,7 @@ void initRuntime(Context&);
 json runtimeTools(Context&);
 json runtimeCall(Context&,const string&,const json&);
 bool runtimeCommand(Context&,const string&);
-void initSkills(Context&);
+void initSkills(Context&,json* initialViews=nullptr);
 json skillTools(Context&);
 json skillCall(Context&,const string&,const json&);
 bool skillCommand(Context&,const string&);

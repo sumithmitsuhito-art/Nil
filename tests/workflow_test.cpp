@@ -22,6 +22,11 @@ int main(){
     CHECK(source("no").empty()||source("no")==std::vector<string>{".gitignore"});
     CHECK(source("好.CPP").at(0)=="文 件/好.cpp");
     CHECK(source("文 件\\好").size()==1);
+    fs::create_directories(cwd/"data/credentials");
+    fs::create_directories(cwd/"runtime/git");
+    auto filtered=pathSource(cwd,p,cwd);
+    for(int i=0;i<100&&filtered("").empty();++i)std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    CHECK(filtered("").size()==4&&filtered("credentials").empty()&&filtered("git/").empty());
     c.state["project"]="here";
     std::ofstream out(dir/"session.jsonl");
     out<<"broken\n";

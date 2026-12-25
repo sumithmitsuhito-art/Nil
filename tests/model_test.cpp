@@ -55,6 +55,13 @@ static void meterTest(){
     partial.usage["output_tokens"]=-1;
     expect(recordUsage(c,partial,false,true)==0&&meter.at("missing")==1);
     Conversation h;
+    expect(h.messageBytes()==2);
+    for(int i=0;i<6;i++){
+        h.messages.push_back({{"role","user"},{"content","中文 🧪\n\"\\\t"}});
+        expect(h.messageBytes()==h.messages.dump().size());
+    }
+    h.replaceMessages(json::array());
+    expect(h.messageBytes()==2);
     json old={{"model",c.model},{"thinking","high"},{"tokens",0},{"id",1},{"window",128000}};
     h.apply(c,old);
     expect(h.outputLimit(c,200)==393216);
@@ -239,6 +246,7 @@ int wmain(int argc,wchar_t** argv){
         };
         history.compact(c,"focus",summarize,50,true);
         expect(history.messages.size()==2&&history.messages.back()["content"]=="keep");
+        expect(history.messageBytes()==history.messages.dump().size());
         history.user(c,string(5000,'b'));
         int calls=0;
         try{

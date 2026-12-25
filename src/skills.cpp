@@ -10,9 +10,13 @@ namespace {
 using Path=fs::path;
 string readText(const Path& p,size_t cap=4194304){
     requireSkill(fs::file_size(p)<=cap,"file too large "+p.u8string());
-    std::ifstream f(p,std::ios::binary);
-    requireSkill(bool(f),"cannot read "+p.u8string());
-    return {std::istreambuf_iterator<char>(f),{}};
+    std::ifstream f(p,std::ios::binary|std::ios::ate);
+    auto size=f.tellg();
+    requireSkill(size>=0&&size<=std::streamoff(cap),"cannot read "+p.u8string());
+    string contents(static_cast<size_t>(size),'\0');
+    f.seekg(0);
+    requireSkill(bool(f.read(contents.data(),size)),"short read "+p.u8string());
+    return contents;
 }
 void save(const Path& p,const string& data){
     std::ofstream f(p,std::ios::binary);
@@ -840,12 +844,20 @@ json Registry::action(json args,bool user){
 }
 }
 
+static bool seedsReady(const json& index){
+    if(!index.value("uiIndexV1",false))return false;
+    for(auto& seed:ui::seeds)
+        if(!index.at("entries").contains(seed.id)&&
+           !(index.contains("removed")&&index.at("removed").contains(seed.id)))return false;
+    return true;
+}
 void installViews(Context& c){
     if(c.safe||c.child||!c.state.value("trusted",false))return;
     // v0.6 indexed UI and ordinary Skills together. Inspect old descriptors
     // once, without running any Skill, before exposing the chooser.
     {
         Registry old(c);
+        if(seedsReady(old.index))return;
         if(!old.index.value("uiIndexV1",false)){
             old.lock();
             for(auto& [id,row]:old.index.at("entries").items()){
@@ -878,18 +890,18 @@ void installViews(Context& c){
     }
 }
 
-json availableViews(Context& c){
+static json viewList(Context& c,Registry& reg){
     json result={{"selected",c.state.value("uiId","nil-rescue")},{"views",json::array()}};
     if(c.safe||c.child||!c.state.value("trusted",false))return result;
-    Registry reg(c);
     const auto& rows=reg.index.at("entries");
     auto current=c.state.value("uiId","");
+    const auto requested=reg.selected();
     if(rows.contains(current)&&rows.at(current).value("nativeView",false)&&
         rows.at(current).value("nativeRevision","")!=c.state.value("uiRev",""))
         result["selected"]="nil-rescue";
     for(const auto& [id,row]:rows.items()){
         if(!reg.visible(row)||row.value("disabled",false)||
-           (!row.value("isUI",false)&&id!=reg.selected()))continue;
+           (!row.value("isUI",false)&&id!=requested))continue;
         if(row.value("isWidget",false)){
             if(c.state["widgets"].contains(id)){
                 const auto& m=c.state["widgets"].at(id);
@@ -909,6 +921,11 @@ json availableViews(Context& c){
     return result;
 }
 
+json availableViews(Context& c){
+    if(c.safe||c.child||!c.state.value("trusted",false))return {{"selected","nil-rescue"},{"views",json::array()}};
+    Registry reg(c);
+    return viewList(c,reg);
+}
 string selectView(Context& c,const string& requested,const string& revision,bool run){
     requireSkill(!c.child&&c.state.value("trusted",false),"请先确认项目信任");
     Registry reg(c);
@@ -936,7 +953,7 @@ void forgetViewApproval(const fs::path& root,const string& id,const string& revi
     reg.persist();
 }
 
-void initSkills(Context& c){
+void initSkills(Context& c,json* initialViews){
     if(c.child) return;
     c.state.erase("gradedSession");
     c.state["manualSkills"]=json::object();
@@ -949,6 +966,13 @@ void initSkills(Context& c){
     if(c.safe) return;
     Registry registry(c);
     registry.startup(false);
+    if(initialViews){
+        if(seedsReady(registry.index))*initialViews=viewList(c,registry);
+        else{
+            installViews(c);
+            *initialViews=availableViews(c);
+        }
+    }
 }
 json skillCatalog(Context& c){return Registry(c).catalog(true);}
 void skillSession(Context& c){

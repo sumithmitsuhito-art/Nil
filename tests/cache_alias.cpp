@@ -73,6 +73,14 @@ int wmain(int argc,wchar_t** argv) try {
         fs::remove(alias);
     }
     fs::create_directory(ie);
+    auto bulk=app/"data"/"versions";
+    for(int i=0;i<160;++i)fs::create_directories(bulk/std::to_string(i)/"deep");
+    for(int i=0;i<500;++i)fs::create_directory(bulk/"157"/"deep"/std::to_string(i));
+    startup(true);
+    auto nested=bulk/"157"/"deep"/"498"/"unexpected";
+    junction(nested,outside);
+    startup(false); // A link buried in a multi-batch parallel scan is still forbidden.
+    fs::remove(nested);
     junction(other,ie);
     startup(false);
     fs::remove(other);

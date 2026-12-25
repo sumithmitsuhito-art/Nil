@@ -70,7 +70,7 @@ struct Console {
         return !w.empty()||!cancelled;
     }
 };
-static const char* help=R"(Nil 0.8.0   Windows / DeepSeek Messages
+static const char* help=R"(Nil 0.9.0   Windows / DeepSeek Messages
 nil [--cwd DIR] [--safe] [--plain] [--trust] [--no-session | --continue | --resume [ID]] [任务]
 nil [-p | --json] [--trust] [--cwd DIR] 任务
 nil doctor | --version | --help
@@ -160,7 +160,7 @@ int cli(int argc,wchar_t** argv){
     for(int i=1;i<argc;++i){
         string a=fs::path(argv[i]).u8string();
         if(a=="--help"||a=="--version"){
-            std::cout<<(a=="--help"?help:"Nil 0.8.0\n")<<(c.root/"data").u8string()<<"\n";return 0;
+            std::cout<<(a=="--help"?help:"Nil 0.9.0\n")<<(c.root/"data").u8string()<<"\n";return 0;
         }else if(a=="--cwd"&&i+1<argc)c.cwd=argv[++i];
         else if(a=="--plain")plain=true;
         else if(a=="--safe")c.safe=true;
@@ -206,7 +206,7 @@ int cli(int argc,wchar_t** argv){
         if(!screen->active())screen.reset();
     }
     if(screen){
-        screen->sources(pathSource(c.cwd,fs::u8path(project)),projectInputs(c),rememberInput);
+        screen->sources(pathSource(c.cwd,fs::u8path(project),c.root),[snapshot=c]{return projectInputs(snapshot);},rememberInput);
         c.display=[&](const string& s,const string& role){screen->write(s,role);};
         c.progress=[&](string status){
             string info=usageFooter(c);
@@ -276,11 +276,12 @@ int cli(int argc,wchar_t** argv){
     auto initialize=[&]{
         initRuntime(c);
         if(!trusted)return;
-        initSkills(c);
         if(!single&&!c.safe&&screen){
-            installViews(c);
-            refreshViews(c,screen.get(),true);
-        }
+            json initial;
+            initSkills(c,&initial);
+            screen->views(initial,true);
+            if(initial.contains("errors"))c.emit("部分界面版本未通过校验，请在 /skills 中回滚。\n");
+        }else initSkills(c);
     };
     initialize();
     if(!id.empty())restoreReport(c);

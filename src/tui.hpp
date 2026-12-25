@@ -38,7 +38,7 @@ public:
     bool active() const;
     using Paths=std::function<std::vector<std::string>(const std::string&)>;
     using Remember=std::function<bool(const std::string&)>;
-    void sources(Paths,std::vector<std::string> history,Remember);
+    void sources(Paths,std::function<std::vector<std::string>()> history,Remember);
     static void trial(const nlohmann::json& config);
     void views(const nlohmann::json& catalog,bool reset=false);
     void prepare(std::unique_ptr<ViewPeer>,const nlohmann::json& manifest);

@@ -1,5 +1,7 @@
 // Real Windows console regression, no API. Only execute an isolated app copy.
 #include <windows.h>
+#include <psapi.h>
+#include <tlhelp32.h>
 #include <filesystem>
 #include <iostream>
 #include <fstream>
@@ -11,6 +13,7 @@
 #include <vector>
 #include <chrono>
 #include <algorithm>
+#include <nlohmann/json.hpp>
 namespace fs=std::filesystem;
 using namespace std::chrono;
 using std::string;
@@ -40,7 +43,7 @@ struct ConsoleTest {
         if(reader.joinable())reader.join();
         if(app)CloseHandle(app);
     }
-    void start(const fs::path& image,const std::wstring& args){
+    void start(const fs::path& image,const std::wstring& args,bool persist=false){
         check(SUCCEEDED(CreatePseudoConsole({112,32},input.read,output.write,0,&terminal)),"CreatePseudoConsole");
         Pipe::drop(input.read);Pipe::drop(output.write);
         reader=std::thread([this]{
@@ -60,7 +63,7 @@ struct ConsoleTest {
         check(UpdateProcThreadAttribute(info.lpAttributeList,0,PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
                                        terminal,sizeof(terminal),nullptr,nullptr),"pseudo handle");
         PROCESS_INFORMATION proc{};
-        std::wstring cmd=L"\""+image.wstring()+L"\" --no-session --trust "+args;
+        std::wstring cmd=L"\""+image.wstring()+L"\" --trust "+(persist?L"":L"--no-session ")+args;
         // Don't let CTest's redirected pipes replace pseudo-console handles.
         DWORD stdio[]={STD_INPUT_HANDLE,STD_OUTPUT_HANDLE,STD_ERROR_HANDLE};
         HANDLE orig[3];
@@ -94,6 +97,8 @@ struct ConsoleTest {
 };
 static void prepare(const fs::path& source,const fs::path& app){
     check(fs::create_directory(app),"duplicate test path");
+    // Prevent the parent source checkout becoming the simulated project.
+    check(fs::create_directory(app/".git"),"project boundary");
     fs::copy_file(source,app/"nil.exe");
     for(fs::path dir:{"runtime/git/mingw64/bin","runtime/git/usr/bin"}){
         fs::create_directories(app/dir);
@@ -104,12 +109,12 @@ static void prepare(const fs::path& source,const fs::path& app){
         }
     }
 }
-static void benchmark(const fs::path& exe){
+static void benchmark(const fs::path& exe,bool persist=false){
     std::vector<double> startup,echo;
     for(int i=0;i<=50;++i){
         ConsoleTest t;
         auto begin=steady_clock::now();
-        t.start(exe,L"");
+        t.start(exe,L"",persist);
         t.expect("输入 /auth");
         auto ready=steady_clock::now();
         t.send("Q");t.expect("Q");
@@ -131,6 +136,82 @@ static void benchmark(const fs::path& exe){
     summary("ConPTY creation through first echo",startup);
     summary("input through echo",echo);
 }
+static void idle(const fs::path& exe){
+    ConsoleTest t;
+    t.start(exe,L"",true);
+    t.expect("输入 /auth");
+    Sleep(1000);
+    auto cpu=[&]{
+        FILETIME created,exit,kernel,user;
+        check(GetProcessTimes(t.app,&created,&exit,&kernel,&user),"process times");
+        auto ticks=[](FILETIME time){return (ULONGLONG(time.dwHighDateTime)<<32)|time.dwLowDateTime;};
+        return ticks(kernel)+ticks(user);
+    };
+    auto memory=[&]{
+        PROCESS_MEMORY_COUNTERS_EX counters{};
+        check(GetProcessMemoryInfo(t.app,reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters),sizeof(counters)),"memory");
+        return counters.PrivateUsage/1024;
+    };
+    auto before=cpu(),peak=memory();
+    auto first=peak;
+    unsigned samples=0;
+    auto id=GetProcessId(t.app);
+    auto start=steady_clock::now();
+    for(int i=1;i<=60;i++){
+        std::this_thread::sleep_until(start+seconds(i));
+        check(WaitForSingleObject(t.app,0)==WAIT_TIMEOUT,"unexpected exit");
+        peak=std::max(peak,memory());
+        auto snap=CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0);
+        check(snap!=INVALID_HANDLE_VALUE,"snapshot");
+        PROCESSENTRY32W process{sizeof(PROCESSENTRY32W)};
+        for(BOOL ok=Process32FirstW(snap,&process);ok;ok=Process32NextW(snap,&process)){
+            if(process.th32ParentProcessID==id){++samples;break;}
+        }
+        CloseHandle(snap);
+    }
+    std::cout<<"idle 60s, CPU "<<(cpu()-before)/10000.<<" ms, private KiB start/peak/end "
+             <<first<<"/"<<peak<<"/"<<memory()<<", samples with children "<<samples<<"/60\n";
+    t.quit();
+}
+static void workload(const fs::path& exe){
+    using json=nlohmann::json;
+    auto app=exe.parent_path(),data=app/"data";
+    std::cout<<"Default UI, session history enabled\n";
+    benchmark(exe,true);
+    // Simulate cold P2 rows and immutable snapshots. These contain no scripts,
+    // no Git objects, and are never activated. Measure index and traversal cost.
+    auto file=data/"skills/index.json";
+    json index;
+    {std::ifstream input(file);input>>index;}
+    for(int i=0;i<1000;++i){
+        string id="spare-"+std::to_string(i),rev(40,'a');
+        index["entries"][id]={{"scope","global"},{"priority","P2"},{"revision",rev},{"history",{rev}},
+            {"isUI",false},{"disabled",false},{"reason","offline fixture"},{"description","inactive skill"}};
+    }
+    {std::ofstream out(file);out<<index.dump();check(bool(out),"write fixture index");}
+    std::cout<<"With 1000 P2 index rows only\n";
+    benchmark(exe,true);
+    for(int i=0;i<1000;++i){
+        string id="spare-"+std::to_string(i),rev(40,'a');
+        auto dir=data/"versions"/id/rev;
+        fs::create_directories(dir);
+        std::ofstream(dir/"SKILL.md")<<"# "<<id<<"\nOffline test instructions\n";
+    }
+    std::cout<<"With 1000 P2 entries and snapshots\n";
+    benchmark(exe,true);
+    for(int i=0;i<16;++i){
+        std::ofstream out(data/"sessions"/("sample-"+std::to_string(i)+".jsonl"),std::ios::binary);
+        for(int n=0;n<128;++n){
+            json e={{"time",i*128+n},{"project",app.u8string()},{"cwd",app.u8string()},{"child",false},
+                {"messages",json::array({json{{"role",n%2?"assistant":"user"},
+                {"content",n%2?string(3900,'a'):"sample prompt "+std::to_string(i*128+n)}}})}};
+            out<<e.dump()<<"\n";
+        }
+        check(bool(out),"write fixture history");
+    }
+    std::cout<<"With 1000 P2 entries and 16 histories\n";
+    benchmark(exe,true);
+}
 int wmain(int argc,wchar_t** argv)try{
     if(argc!=3)return 2;
     _wputenv_s(L"DEEPSEEK_API_KEY",L"");
@@ -138,7 +219,22 @@ int wmain(int argc,wchar_t** argv)try{
     auto exe=app/"nil.exe";
     prepare(argv[1],app);
     if(std::wstring(argv[2])==L"--bench"){benchmark(exe);return 0;}
+    if(std::wstring(argv[2])==L"--workload"){workload(exe);return 0;}
+    if(std::wstring(argv[2])==L"--idle"){idle(exe);return 0;}
     fs::copy(argv[2],app/"ui-pulse",fs::copy_options::recursive);
+    {
+        auto sessions=app/"data/sessions";
+        fs::create_directories(sessions);
+        using json=nlohmann::json;
+        std::ofstream(sessions/"sample.jsonl")<<json{{"time",1},{"project",app.u8string()},{"child",false},
+            {"messages",json::array({json{{"role","user"},{"content","PROMPT-FROM-HISTORY"}}})}}.dump()<<"\n";
+        ConsoleTest t;
+        t.start(exe,L"",true);
+        t.expect("输入 /auth");t.send("Unsaved");t.expect("Unsaved");
+        t.send("\x12");t.expect("PROMPT-FROM-HISTORY");
+        t.send("\x1b");t.expect("Unsaved");
+        t.send("\x15");Sleep(80);t.quit();
+    }
     {
         ConsoleTest t;
         t.start(exe,L"");
