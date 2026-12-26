@@ -1,58 +1,63 @@
 #include "nil.hpp"
 #include <windows.h>
 #include <iostream>
-#include <fstream>
-#include <cassert>
 namespace nil {
 bool busyPath(Context&, const fs::path&){return false;}
 json webPost(Context&,const string&,const json&){return {{"title","hello"},{"content","abc"}};}
 }
 using namespace nil;
-int wmain(int argc,wchar_t**argv){
-    if(argc==3&&std::wstring(argv[1])==L"--nil-watch")return watchJob(fs::path(argv[2]).u8string());
-    initData();
-    Context c;string msg;
-    c.emit=[&](string s){msg=s;};
-    c.session="test";
-    c.cwd=fs::absolute(fs::path(argv[1]));
-    fs::create_directories(c.cwd);
-    initRuntime(c);
-    if(argc>2){
-        runtimeCommand(c,"/jobs run --background --timeout 20 -- sleep 10");
-        auto id=json::parse(msg)["jobId"].get<string>();
-        runtimeCommand(c,"/jobs keep "+id);
-        std::ofstream(c.cwd/"owner-id")<<id;return 0;
-    }
-    auto p=process(c.cwd,{"git","--version"});
-    assert(p.code==0&&p.out.find("git version")==0);
-    auto run=[&](json a){auto j=runtimeCall(c,"bash",a);std::cerr<<j.dump()<<std::endl;return j;};
-    auto j=run({{"action","run"},{"command","pwd -W; echo \"$HOME\"; git --version; cat"}});
-    assert(j["exitCode"]==0&&j["stdout"].get<string>().find("git version")!=string::npos);
-    j=run({{"action","run"},{"command","sleep 4"},{"timeoutMs",180}});
-    assert(j["state"]=="timed_out");
-    runtimeCommand(c,"/terminal new t");
-    run({{"action","run"},{"terminal","t"},{"command","export A=works; cd .."},{"timeoutMs",2000}});
-    j=run({{"action","run"},{"terminal","t"},{"command","echo $A"},{"timeoutMs",2000}});
-    assert(j["stdout"]=="works\n");
-    runtimeCommand(c,"/terminal close t");
-    STARTUPINFOW si{sizeof(si)};PROCESS_INFORMATION pi{};
-    std::wstring command=L"test \""+c.cwd.wstring()+L"\" keep";
-    assert(CreateProcessW(argv[0],command.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,nullptr,&si,&pi));
-    WaitForSingleObject(pi.hProcess,5000);CloseHandle(pi.hProcess);CloseHandle(pi.hThread);
-    string id;std::ifstream(c.cwd/"owner-id")>>id;
-    Sleep(200);
-    runtimeCommand(c,"/jobs attach "+id);
-    runtimeCommand(c,"/jobs stop "+id);
-    assert(json::parse(msg)["state"]=="cancelled");
-    auto f=std::to_string(GetTickCount64())+".txt";
-    auto v=runtimeCall(c,"write",{{"path",f},{"content","hello\r\n"}})["version"];
-    json edit={{"path",f},{"expectedVersion",v},{"changes",json::array({{{"oldText","hello"},{"newText","world"}}})}};
-    runtimeCall(c,"edit",edit);
-    assert(runtimeCall(c,"read",{{"path",f}})["content"]=="world\r\n");
-    bool conflict=false;
-    try{runtimeCall(c,"edit",edit);}catch(...){conflict=true;}
-    assert(conflict);
-    assert(runtimeCall(c,"webfetch",{{"url","https://example.invalid"},{"limit",1}})["nextOffset"]==1);
-    std::cout<<"runtime ok\n";
+static void check(bool ok,const string& why){
+    if(!ok)throw std::runtime_error(why);
 }
+int wmain(int argc,wchar_t**argv) try {
+    if(argc==3&&std::wstring(argv[1])==L"--nil-watch")return watchJob(fs::path(argv[2]).u8string());
+    _wputenv_s(L"DEEPSEEK_API_KEY",L"");
+    initData();
+    Context c;
+    c.emit=[](string){};
+    c.session="test";
+    c.cwd=fs::current_path()/(L"运行 测试 "+std::to_wstring(GetTickCount64()));
+    check(fs::create_directory(c.cwd)&&fs::create_directory(c.cwd/".git"),"fixture");
+    initRuntime(c);
+    auto run=[&](json a){return runtimeCall(c,"bash",a);};
+    auto j=run({{"action","run"},{"command","pwd -W; cygpath -aw \"$HOME\"; git --version; cat"}});
+    auto out=j.at("stdout").get<string>();
+    auto home=fs::canonical(argv[0]).parent_path()/"data"/"shell";
+    check(j.at("exitCode")==0&&out.find(c.cwd.generic_u8string())==0&&out.find(home.u8string())!=string::npos&&
+          out.find("git version")!=string::npos,"cwd, HOME, bundled Git or stdin: "+j.dump());
 
+    // Expiring the wait budget must keep the same command and its eventual exit code.
+    j=run({{"action","run"},{"command","echo once; sleep 0.4; exit 7"},{"waitMs",20},{"timeoutMs",5000}});
+    auto id=j.at("jobId");
+    check(j.at("state")=="running"&&j.at("background")==true,"wait should detach");
+    bool denied=false;
+    try{run({{"action","keep"},{"jobId",id}});}catch(const std::exception&){denied=true;}
+    check(denied,"model kept a job");
+    j=run({{"action","wait"},{"jobId",id},{"waitMs",5000}});
+    check(j.at("jobId")==id&&j.at("state")=="failed"&&j.at("exitCode")==7&&j.at("stdout")=="once\n"&&
+          j.at("keep")==false,"unexpected final result: "+j.dump());
+    for(string term:{"alpha","beta"}){
+        fs::create_directory(c.cwd/term);
+        runtimeCommand(c,"/terminal new "+term);
+        j=run({{"action","run"},{"terminal",term},{"command","export NIL_TEST="+term+"; cd "+term}});
+        check(j.at("exitCode")==0&&fs::equivalent(fs::u8path(j.at("terminalCwd").get<string>()),c.cwd/term),j.dump());
+    }
+    for(string term:{"alpha","beta"}){
+        j=run({{"action","run"},{"terminal",term},{"command","echo \"$NIL_TEST\"; pwd -W"}});
+        check(j.at("stdout")==term+"\n"+(c.cwd/term).generic_u8string()+"\n","terminal leak: "+j.dump());
+    }
+    j=run({{"action","run"},{"command","echo \"$NIL_TEST\"; pwd -W"}});
+    check(j.at("stdout")=="\n"+c.cwd.generic_u8string()+"\n","ordinary shell leak: "+j.dump());
+    for(string term:{"alpha","beta"})runtimeCommand(c,"/terminal close "+term);
+
+    auto v=runtimeCall(c,"write",{{"path","file.txt"},{"content","hello\r\n"}}).at("version");
+    json edit={{"path","file.txt"},{"expectedVersion",v},{"changes",json::array({{{"oldText","hello"},{"newText","world"}}})}};
+    runtimeCall(c,"edit",edit);
+    check(runtimeCall(c,"read",{{"path","file.txt"}}).at("content")=="world\r\n","edit");
+    bool conflict=false;
+    try{runtimeCall(c,"edit",edit);}catch(const std::exception&){conflict=true;}
+    check(conflict,"stale write");
+    check(runtimeCall(c,"webfetch",{{"url","https://example.invalid"},{"limit",1}}).at("nextOffset")==1,"offline page");
+    std::cout<<"runtime ok\n";
+    return 0;
+}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}

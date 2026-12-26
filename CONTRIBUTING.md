@@ -41,10 +41,13 @@ ctest --test-dir build -C Release --output-on-failure
 |---|---|---|
 | 模型、协议、会话、计量 | `stream_replay`、`usage_replay`、`model_capabilities`、`budget_replay`、`rules_and_context` | 断流、工具结果配对、预算、压缩失败、日志恢复 |
 | 密钥与数据根 | `credentials`、`cache_alias`、`doctor` | 虚构凭据、无明文、外部联接和只读路径 |
+| Git Bash 与任务接管 | `runtime`、`job_recovery` | 普通命令隔离、硬时限、进程树、正常和异常退出、跨窗口接管、旧记录拒绝控制 |
 | 主子任务与 Skill | `agents`、`skills`、`skill_loop` | 冲突、禁用、预算、版本失败回退，下一轮与新会话复用 |
 | 界面与检索 | `tui`、`workflow`、`richtext` | 实际控制台中文输入、滚动、粘贴、退出与窗口变化 |
 
-v0.9.2 默认注册 15 项。配置时追加 `-DNIL_UI_EXAMPLE=ON` 并重新构建，启用第 16 项 `console_ui`。在 build 目录运行 `.\Release\nil_console_test.exe (Resolve-Path .\Release\nil.exe).Path --bench` 可测量伪终端回显。历史测试 `runtime_test.cpp` 单独运行。模型回放只验证协议与本地逻辑，不能说明远端响应质量或实际费用。
+v0.9.3 默认注册 17 项。配置时追加 `-DNIL_UI_EXAMPLE=ON` 并重新构建，启用第 18 项 `console_ui`。在 build 目录运行 `.\Release\nil_console_test.exe (Resolve-Path .\Release\nil.exe).Path --bench` 可测量伪终端回显。模型回放只验证协议与本地逻辑，不能说明远端响应质量或实际费用。
+
+用 `ctest --test-dir build -C Release -R "^(runtime|job_recovery)$" --output-on-failure` 复测 D05–D08。`job_recovery` 在构建目录生成隔离副本，通过管道操作真实 CLI，异常退出仅强制结束自己启动的测试窗口进程。测试用的后台命令有独立硬时限，后代进程也会自行到期。
 
 [性能测量说明](docs/Performance.md)列出 `--workload`、`--frames` 和 `--idle` 的测量边界及复现命令。始终从隔离构建目录运行这些测试。
 

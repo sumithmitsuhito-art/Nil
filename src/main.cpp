@@ -70,7 +70,7 @@ struct Console {
         return !w.empty()||!cancelled;
     }
 };
-static const char* help=R"(Nil 0.9.2   Windows / DeepSeek Messages
+static const char* help=R"(Nil 0.9.3   Windows / DeepSeek Messages
 nil [--cwd DIR] [--safe] [--plain] [--trust] [--no-session | --continue | --resume [ID]] [任务]
 nil [-p | --json] [--trust] [--cwd DIR] 任务
 nil doctor | --storage | --version | --help
@@ -91,6 +91,7 @@ nil doctor | --storage | --version | --help
 全屏 Ctrl+T 切换思考显示，Ctrl+O 切换工具详情
 @ 补全路径，Ctrl+R 搜索输入历史，Ctrl+P 展开或折叠大段粘贴
 /skills 管理技能  /skills list  /skill ID  /agents  /jobs  /terminal  /diff  !命令  /quit
+/jobs run --background --timeout 秒 -- 命令    /jobs keep|unkeep|attach|logs|status|stop ID
 /ui 预览主界面  /ui list  /ui ID  /ui back  /ui reset   F6 热切换   F12 应急视图
 /ui run ID  明确授权并运行受信任的原生界面（本机可执行程序，可见普通屏幕内容）
 )";
@@ -165,7 +166,7 @@ int cli(int argc,wchar_t** argv){
             std::cout<<storageReport(c);return 0;
         }
         if(a=="--help"||a=="--version"){
-            std::cout<<(a=="--help"?help:"Nil 0.9.2\n")<<(c.root/"data").u8string()<<"\n";return 0;
+            std::cout<<(a=="--help"?help:"Nil 0.9.3\n")<<(c.root/"data").u8string()<<"\n";return 0;
         }else if(a=="--cwd"&&i+1<argc)c.cwd=argv[++i];
         else if(a=="--plain")plain=true;
         else if(a=="--safe")c.safe=true;
@@ -290,6 +291,7 @@ int cli(int argc,wchar_t** argv){
     };
     initialize();
     if(!id.empty())restoreReport(c);
+    if(!single)reportKeptJobs(c);
     auto ui=c.state.value("ui",json::object());
     if(screen){
         string greeting=ui.value("greeting","");

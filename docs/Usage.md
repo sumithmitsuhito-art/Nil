@@ -2,7 +2,7 @@
 
 [首页](../README.md) · [当前版本与限制](Nil-Status.md) · [安全说明](../SECURITY.md)
 
-本篇面向 0.9.2。文中的 `/命令` 在 Nil 内输入，`nil --参数` 在终端中运行。尖括号表示需要替换的值，方括号表示可选参数。按 `/` 打开内置命令选择，当前程序的 `--help` 是启动参数的直接依据。
+本篇面向 0.9.3。文中的 `/命令` 在 Nil 内输入，`nil --参数` 在终端中运行。尖括号表示需要替换的值，方括号表示可选参数。按 `/` 打开内置命令选择，当前程序的 `--help` 是启动参数的直接依据。
 
 ## 启动与工作目录
 
@@ -77,6 +77,17 @@
 | 运行后台任务 | `/jobs run --background --timeout 20 -- sleep 10`，示例里的时限单位是秒 |
 | 保留、接管、停止 | `/jobs keep <ID>`、`/jobs attach <ID>`、`/jobs stop <ID>`。保留仅针对选定的命令 |
 | 复用 Bash 环境 | `/terminal new build`、`/terminal use build`、`/terminal reset build`、`/terminal close build`。支持保留目录与变量，交互式全屏应用不在本轮范围内 |
+
+### 跨窗口接管后台命令
+
+在可信的测试项目里启动 Nil，输入 `/jobs run --background --timeout 120 -- echo ready && sleep 90`。记下返回的 `jobId`，后续用它替换 `<ID>`。
+
+1. 在原窗口执行 `/jobs keep <ID>`，确认返回 `"keep":true`，然后输入 `/quit`。未保留的任务随控制窗口退出。只有用户可以保留独立的非交互 Bash 命令，具名终端不支持保留。
+2. 在原命令结束前，用同一份 Nil 打开同一可信项目。启动时会提示仍在运行的保留任务。也可用 `/jobs` 列表核对。用 `/jobs logs <ID>` 查看输出，追加上次返回的 `nextCursor` 可读后续内容。
+3. 用 `/jobs status <ID>` 看状态。运行中 `owner` 为 0 表示当前无人控制。输入 `/jobs attach <ID>` 接管，原启动时间和总时限保持不变。另一个窗口仍在控制时，只能查看。
+4. 用 `/jobs stop <ID>` 停止，或用 `/jobs unkeep <ID>` 恢复随当前窗口退出。接管后保留标志仍有效，直到手动取消保留或命令结束。
+
+`cancelled` 表示取消，`timed_out` 表示达到硬时限，`lost` 表示无法确认任务身份或结束状态。失联时应先核对日志与实际进程，避免重复启动。保留不能让命令在 Windows 重启后自动恢复。
 
 ### 模型选择与能力更新
 

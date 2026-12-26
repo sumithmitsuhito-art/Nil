@@ -41,6 +41,7 @@ struct ProcResult {int code; std::string out,err;};
 ProcResult process(const fs::path& cwd, const std::vector<string>& args, string input="", int timeoutMs=300000);
 int watchJob(string id);
 void initRuntime(Context&);
+void reportKeptJobs(Context&);
 json runtimeTools(Context&);
 json runtimeCall(Context&,const string&,const json&);
 bool runtimeCommand(Context&,const string&);

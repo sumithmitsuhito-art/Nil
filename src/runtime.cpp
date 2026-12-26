@@ -625,6 +625,8 @@ namespace {
 struct Control {
     volatile LONG owner,keep,stop,timeout,bg;
     ULONGLONG created;
+    volatile LONG64 ownerStart;
+    char current[25]; // A named terminal reuses its channel across commands.
 };
 ULONGLONG birth(HANDLE p){
     FILETIME t,e,k,u;require(GetProcessTimes(p,&t,&e,&k,&u),"无法核验时间");
@@ -632,12 +634,13 @@ ULONGLONG birth(HANDLE p){
 }
 struct Channel {
     Handle h;Control* ptr=nullptr;
+    wstring name;
     Channel(string id,bool create=false){
-        auto n=L"Local\\Nil"+fs::u8path(version(home().u8string()+id)).wstring();
+        name=L"Local\\Nil"+fs::u8path(version(home().u8string()+id)).wstring();
         if(create){
-            h.reset(CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,sizeof(Control),n.c_str()));
+            h.reset(CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,sizeof(Control),name.c_str()));
             require(h&&GetLastError()!=ERROR_ALREADY_EXISTS,"重复任务");
-        }else h.reset(OpenFileMappingW(FILE_MAP_WRITE,FALSE,n.c_str()));
+        }else h.reset(OpenFileMappingW(FILE_MAP_WRITE,FALSE,name.c_str()));
         if(h)ptr=(Control*)MapViewOfFile(h,FILE_MAP_WRITE,0,0,sizeof(Control));
         if(create)require(ptr,"任务通道失败");
     }
@@ -653,10 +656,62 @@ json status(string id){
     require(j.at("jobId")==id,"任务记录不匹配");return j;
 }
 bool live(const json& j,Control* p){
-    if(!p)return false;
+    if(!p||j.at("jobId").get_ref<const string&>().compare(0,string::npos,p->current,sizeof p->current)!=0)return false;
     Handle h(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE,FALSE,j.at("watchPid").get<DWORD>()));
-    return h&&WaitForSingleObject(h,0)==WAIT_TIMEOUT&&birth(h)==j.at("watchStart").get<ULONGLONG>()&&
-        same(imagePath(h),imagePath())&&p->created==birth(h);
+    if(!h||WaitForSingleObject(h,0)!=WAIT_TIMEOUT)return false;
+    try{
+        auto created=birth(h);
+        return created==j.at("watchStart").get<ULONGLONG>()&&p->created==created&&same(imagePath(h),imagePath());
+    }catch(const std::exception&){return false;}
+}
+bool owns(const Control& ctl){
+    return ctl.owner==LONG(GetCurrentProcessId())&&ULONGLONG(ctl.ownerStart)==birth(GetCurrentProcess());
+}
+void attach(Channel& channel,const json& j){
+    auto& ctl=*channel.ptr;
+    require(ctl.keep,"仅可接管保留任务");
+    // Serialize contenders. Publish the PID last so an interrupted claim leaves
+    // the channel free or a complete (PID, creation time) pair for the watcher.
+    Handle lock(CreateMutexW(nullptr,FALSE,(channel.name+L"-attach").c_str()));
+    require(lock,"无法锁定任务通道");
+    auto result=WaitForSingleObject(lock,500);
+    require(result==WAIT_OBJECT_0||result==WAIT_ABANDONED,"其他窗口正在接管");
+    struct Unlock {HANDLE h;~Unlock(){ReleaseMutex(h);}} unlock{lock};
+    // A just-closed window can still appear as owner until the next watcher poll.
+    // Only the watcher may release its handle. Never steal a live owner's slot.
+    LONG previous=ctl.owner;
+    if(previous&&!owns(ctl)){
+        Handle process(OpenProcess(SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,FALSE,previous));
+        if(!process||WaitForSingleObject(process,0)!=WAIT_TIMEOUT||birth(process)!=ULONGLONG(ctl.ownerStart)){
+            auto until=GetTickCount64()+500;
+            while(ctl.owner==previous&&GetTickCount64()<until)Sleep(5);
+        }
+    }
+    require(live(j,&ctl)&&!ctl.stop,"任务已结束或失联");
+    if(!ctl.owner&&ctl.keep&&!ctl.stop){
+        InterlockedExchange64(&ctl.ownerStart,birth(GetCurrentProcess()));
+        InterlockedExchange(&ctl.owner,LONG(GetCurrentProcessId()));
+    }
+}
+void snapshot(json& j,const Control& ctl){
+    LONG owner=ctl.owner;
+    j["owner"]=owner;j["ownerStart"]=owner?ULONGLONG(ctl.ownerStart):0;
+    j["keep"]=bool(ctl.keep);j["background"]=bool(ctl.bg);j["timeoutMs"]=LONG(ctl.timeout);
+    j["elapsedMs"]=GetTickCount64()-j.at("started").get<ULONGLONG>();
+}
+bool stopTree(Child& child){
+    child.in.reset();
+    WaitForSingleObject(child.proc,120);
+    // Even a shell that exited during the grace period can leave descendants.
+    if(!TerminateJobObject(child.job,1))return false;
+    auto until=GetTickCount64()+1000;
+    do{
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info{};
+        if(!QueryInformationJobObject(child.job,JobObjectBasicAccountingInformation,&info,sizeof info,nullptr))return false;
+        if(!info.ActiveProcesses)return true;
+        Sleep(10);
+    }while(GetTickCount64()<until);
+    return false;
 }
 string shellQuote(string s){
     string q="'";for(char c:s)if(c=='\'')q+="'\\''";else q+=c;return q+"'";
@@ -687,6 +742,7 @@ int watchJob(string id){
         Channel channel(id,true);auto& ctl=*channel.ptr;
         ctl.created=birth(GetCurrentProcess());
         ctl.owner=j.at("owner").get<LONG>();
+        ctl.ownerStart=j.at("ownerStart").get<LONG64>();
         Handle owner(OpenProcess(SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,FALSE,ctl.owner));
         require(owner&&birth(owner)==j.at("ownerStart").get<ULONGLONG>()&&same(imagePath(owner),imagePath()),"所有者不存在");
         bool named=!j.at("terminal").get<string>().empty();
@@ -696,11 +752,12 @@ int watchJob(string id){
         if(!named)child.in.reset();
         for(;;){
             auto current=j.at("jobId").get<string>();
+            auto done=record(current,".done");
+            current.copy(ctl.current,sizeof ctl.current);
             auto start=GetTickCount64();
             ctl.timeout=j.at("timeoutMs").get<LONG>();ctl.bg=j.at("background").get<bool>();
             j.update(json{{"state","running"},{"watchPid",GetCurrentProcessId()},{"watchStart",ctl.created},
                      {"started",start},{"exitCode",nullptr},{"log",record(current,".out").filename().u8string()}});
-            auto done=record(current,".done");
             if(named){
                 string command=j.at("command");
                 child.send("builtin eval "+shellQuote(command)+" </dev/null\n__nil_rc=$?\n"
@@ -709,25 +766,35 @@ int watchJob(string id){
             Log out{record(current,".out")},err{record(current,".err")};
             string state="running";int code=0;bool terminalAlive=false;
             auto save=[&]{
-                j["state"]=state;j["elapsedMs"]=GetTickCount64()-start;j["timeoutMs"]=LONG(ctl.timeout);
-                j["keep"]=bool(ctl.keep);j["background"]=bool(ctl.bg);
+                j["state"]=state;snapshot(j,ctl);
                 j["truncated"]=out.size>4194304||err.size>4194304;
                 publish(record(current),stringify(j));
             };
+            // Startup looks for hints, never opening every historical job.
+            // The control channel remains authoritative if a hint is missing.
+            Handle hint;
             save();
             for(;;){
                 out.poll(child.out);err.poll(child.err);
+                if(ctl.keep&&!hint){
+                    hint.reset(CreateFileW(record(current,".keep").c_str(),GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_DELETE,
+                        nullptr,CREATE_NEW,FILE_ATTRIBUTE_TEMPORARY|FILE_FLAG_DELETE_ON_CLOSE,nullptr));
+                }else if(!ctl.keep&&hint)hint.reset();
                 if(ctl.owner){
-                    if(!owner)owner.reset(OpenProcess(SYNCHRONIZE,FALSE,ctl.owner));
+                    if(!owner){
+                        owner.reset(OpenProcess(SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,FALSE,ctl.owner));
+                        try{
+                            if(owner&&(birth(owner)!=ULONGLONG(ctl.ownerStart)||!same(imagePath(owner),imagePath())))owner.reset();
+                        }catch(const std::exception&){owner.reset();}
+                    }
                     if(!owner||WaitForSingleObject(owner,0)!=WAIT_TIMEOUT){
                         owner.reset();InterlockedExchange(&ctl.owner,0);
                     }
                 }
                 bool timed=ctl.timeout>0&&GetTickCount64()-start>=ULONG(ctl.timeout);
                 if(ctl.stop||(!ctl.owner&&!ctl.keep)||timed){
-                    child.in.reset();state="stopping";save();
-                    if(WaitForSingleObject(child.proc,120)==WAIT_TIMEOUT)TerminateJobObject(child.job,1);
-                    state=WaitForSingleObject(child.proc,1000)==WAIT_OBJECT_0?(timed?"timed_out":"cancelled"):"lost";
+                    state="stopping";save();
+                    state=stopTree(child)?(timed?"timed_out":"cancelled"):"lost";
                     break;
                 }
                 if(child.finished()){
@@ -764,6 +831,14 @@ bool running(const json&j){return j["state"]=="running"||j["state"]=="stopping";
 bool visible(Context& c,const json& j,bool local){
     return j.at("project")==c.state["project"]&&(local||(!j.at("local").get<bool>()&&j.at("session")==c.session));
 }
+void refreshJob(json& j,Control* ctl){
+    if(!running(j))return;
+    if(live(j,ctl)){snapshot(j,*ctl);return;}
+    // The watcher may have published its final record since our first read.
+    auto latest=status(j.at("jobId"));
+    if(!running(latest))j=std::move(latest);
+    else j["state"]="lost";
+}
 json jobs(Context&c,const json&a,bool local){
     string op=field(a,"action"),id;int wait=0;
     auto& terms=c.state["terminals"][c.session];
@@ -776,8 +851,7 @@ json jobs(Context&c,const json&a,bool local){
                 if(visible(c,j,local)){
                     if(running(j)){
                         Channel ch(j["channel"].get<string>());
-                        if(!live(j,ch.ptr))j["state"]="lost";
-                        else{j["keep"]=bool(ch.ptr->keep);j["elapsedMs"]=GetTickCount64()-j.at("started").get<ULONGLONG>();}
+                        refreshJob(j,ch.ptr);
                     }
                     all.push_back(j);
                 }
@@ -815,7 +889,7 @@ json jobs(Context&c,const json&a,bool local){
             watch.send(j.dump());watch.in.reset();
             for(int i=0;i<500&&!fs::exists(record(id))&&!watch.finished();++i)Sleep(10);
         }else{
-            Channel ch(channel);require(live(status(terms.at(term).get<string>()),ch.ptr),"终端失联，请 reset");
+            Channel ch(channel);require(live(status(terms.at(term).get<string>()),ch.ptr)&&owns(*ch.ptr),"终端失联，请 reset");
             publish(record(channel,".next"),j.dump(),false);
             for(int i=0;i<500&&!fs::exists(record(id));++i)Sleep(10);
         }
@@ -830,15 +904,11 @@ json jobs(Context&c,const json&a,bool local){
     }
     auto j=status(id);require(visible(c,j,local),"任务不可见");
     Channel ch(j.at("channel").get<string>());auto ctl=ch.ptr;
-    if(running(j)&&!live(j,ctl))j["state"]="lost";
+    refreshJob(j,ctl);
     if(op!="run"&&op!="wait"&&op!="output"&&op!="status"){
         require(running(j),"任务已结束或失联");
-        auto me=LONG(GetCurrentProcessId());
-        if(local&&op=="attach"){
-            require(ctl->keep,"仅可接管保留任务");
-            InterlockedCompareExchange(&ctl->owner,me,0);
-        }
-        require(ctl->owner==me,"任务由其他窗口控制或尚未接管");
+        if(local&&op=="attach")attach(ch,j);
+        require(owns(*ctl),"任务由其他窗口控制或尚未接管");
         if(op=="stop"){ctl->stop=1;wait=2500;}
         else if(op=="background")ctl->bg=1;
         else if(local&&op=="timeout")ctl->timeout=number(a,"timeoutMs",300000);
@@ -850,7 +920,7 @@ json jobs(Context&c,const json&a,bool local){
     while(running(j)&&GetTickCount64()-start<ULONG(wait)&&!*c.cancel){
         if(op=="run"&&ctl->bg)break;
         Sleep(25);j=status(id);
-        if(running(j)&&!live(j,ctl)){j=status(id);if(running(j))j["state"]="lost";}
+        refreshJob(j,ctl);
     }
     if(running(j)&&op=="run"&&c.display&&*c.cancel&&!a.value("background",false)){
         ctl->stop=1;
@@ -858,8 +928,7 @@ json jobs(Context&c,const json&a,bool local){
     }
     if(running(j)){
         if(op=="run")ctl->bg=1;
-        j["keep"]=bool(ctl->keep);j["background"]=bool(ctl->bg);j["timeoutMs"]=LONG(ctl->timeout);
-        j["elapsedMs"]=GetTickCount64()-j.at("started").get<ULONGLONG>();
+        snapshot(j,*ctl);
     }
 
     constexpr uint64_t radix=1ull<<23;
@@ -878,6 +947,26 @@ json jobs(Context&c,const json&a,bool local){
 }
 }
 
+
+void reportKeptJobs(Context& c){
+    if(!enabled(c)||c.child)return;
+    WIN32_FIND_DATAW file{};
+    auto pattern=data("jobs")/L"J*.keep";
+    auto h=FindFirstFileW(pattern.c_str(),&file);
+    if(h==INVALID_HANDLE_VALUE)return;
+    struct CloseSearch {HANDLE h;~CloseSearch(){FindClose(h);}} search{h};
+    do{
+        try{
+            auto id=Path(file.cFileName).stem().u8string();
+            auto j=status(id);
+            if(!visible(c,j,true)||j.at("state")!="running"||j.at("channel")!=id)continue;
+            Channel channel(id);
+            if(!live(j,channel.ptr)||!channel.ptr->keep||channel.ptr->stop)continue;
+            c.emit("发现保留任务 "+id+" · "+j.at("cwd").get<string>()+" · /jobs logs "+id+
+                (channel.ptr->owner?" · 其他窗口控制中\n":" · /jobs attach "+id+"\n"));
+        }catch(const std::exception&){/* The job may have finished during enumeration. */}
+    }while(FindNextFileW(h,&file));
+}
 
 json runtimeTools(Context& c){
     auto tools=json::array();
@@ -988,7 +1077,7 @@ bool runtimeCommand(Context&c,const string&line){
                 require(action=="reset"||action=="close","未知操作");
                 if(terms[id]!=""){
                     auto j=status(terms[id].get<string>());Channel ch(j.at("channel"));
-                    if(live(j,ch.ptr)&&ch.ptr->owner==LONG(GetCurrentProcessId()))ch.ptr->stop=1;
+                    if(live(j,ch.ptr)&&owns(*ch.ptr))ch.ptr->stop=1;
                 }
                 if(action=="close"){
                     terms.erase(id);if(c.state["activeTerminal"][c.session]==id)c.state["activeTerminal"].erase(c.session);
