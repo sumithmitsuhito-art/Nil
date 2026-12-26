@@ -929,6 +929,7 @@ json jobs(Context&c,const json&a,bool local){
     if(running(j)){
         if(op=="run")ctl->bg=1;
         snapshot(j,*ctl);
+        if(op=="run"&&c.onBackground&&!c.child)c.onBackground(c,id,local);
     }
 
     constexpr uint64_t radix=1ull<<23;
@@ -947,6 +948,30 @@ json jobs(Context&c,const json&a,bool local){
 }
 }
 
+
+json backgroundStatus(const Context& c,const string& id,bool local){
+    // No command execution, control changes or project-wide history scan.
+    auto j=status(id);
+    require(j.at("project")==c.state.at("project")&&j.at("session")==c.session&&j.at("local")==local,
+            "任务不属于当前会话");
+    if(running(j)){
+        Channel channel(j.at("channel"));
+        refreshJob(j,channel.ptr);
+    }
+    auto state=j.at("state").get<string>();
+    require(running(j)||state=="succeeded"||state=="failed"||state=="cancelled"||state=="timed_out"||state=="lost",
+            "任务状态无法核验");
+    json result={{"state",state}};
+    if(j.contains("exitCode")&&j.at("exitCode").is_number_integer())result["exitCode"]=j.at("exitCode").get<int>();
+    if(running(j)||state=="lost")return result;
+    // Only the local display gets a short excerpt. Avoid reading a multi-MiB log.
+    for(string stream:{"out","err"}){
+        std::ifstream f(record(id,"."+stream),std::ios::binary);
+        char buf[256];
+        if(f.read(buf,sizeof buf)||f.gcount())result[stream]=string(buf,size_t(f.gcount()));
+    }
+    return result;
+}
 
 void reportKeptJobs(Context& c){
     if(!enabled(c)||c.child)return;

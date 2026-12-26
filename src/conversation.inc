@@ -121,6 +121,24 @@ struct Conversation {
     int id=0,parent=0;
     bool needsNewline=false;
     std::map<int,json> tree;
+    // Delivery follows the physical journal, independent of the selected branch
+    // and of message snapshots. Replaying a node must never re-arm a job.
+    std::map<string,bool> watching; // true = local command, never sent to the model
+    std::map<string,string> jobUpdates;
+    void trackJobs(const json& e){
+        auto event=e.value("event","");
+        if(event=="job_watch"){
+            watching[e.at("jobId").get<string>()]=e.at("local").get<bool>();
+        }else if(event=="job_done"){
+            auto id=e.at("jobId").get<string>();
+            auto it=watching.find(id);
+            if(it==watching.end())return;
+            if(!it->second)jobUpdates[id]=e.at("result").get<string>();
+            watching.erase(it);
+        }else if(event=="agent_report"&&e.contains("jobIds")){
+            for(auto& id:e.at("jobIds"))jobUpdates.erase(id.get<string>());
+        }
+    }
     void apply(Context& c,const json& e){
         parent=e.at("id");
         if(e.contains("name"))name=e.at("name");
@@ -172,6 +190,7 @@ struct Conversation {
                 if((!readonly&&e.at("cwd")!=c.cwd.u8string())||e.at("child")!=c.child||e.at("project")!=c.state.at("project"))throw runtime_error("会话目录或角色不同，请明确使用原 --cwd");
                 id=e.at("id");
                 tree[id]=e;
+                trackJobs(e);
             }
             if(!create&&!id)throw runtime_error("找不到有效记录");
             select(c,id);
@@ -204,7 +223,16 @@ struct Conversation {
             needsNewline=false;
         }
         tree[++id]=e;
+        trackJobs(e);
         apply(c,e);
+    }
+    void appendJobUpdates(Context& c){
+        if(jobUpdates.empty()||c.child||c.safe||!c.state.value("trusted",false))return;
+        string text="后台命令状态更新（以此为准，按需用 bash output 查看日志）";
+        json ids=json::array();
+        for(auto& [id,result]:jobUpdates){ids.push_back(id);text+="\n"+id+" "+result;}
+        save(c,{{"event","agent_report"},{"jobIds",ids},
+                {"messages",json::array({json{{"role","user"},{"content",text}}})}});
     }
     void user(Context& c,const string& s,bool generated=false){
         json e={{"messages",json::array({json{{"role","user"},{"content",s}}})}};
@@ -331,7 +359,7 @@ struct Conversation {
             json req={{"model",c.model},{"stream",true},{"max_tokens",limitOut},{"thinking",{{"type","disabled"}}},
                 {"system",instruction},{"messages",json::array({json{{"role","user"},{"content",summary+"\n"+clean(chunk)+liveState}}})}};
             if(estimate(req)+limitOut>remainingBudget(c))throw runtime_error("摘要超出剩余预算");
-            auto quiet=c;quiet.display={};quiet.progress={};quiet.emit=[](string){};
+            auto quiet=c;quiet.display={};quiet.streamText={};quiet.progress={};quiet.emit=[](string){};
             Stream reply{quiet};request(c,req,reply,send,true);
             if(reply.text.empty()||!reply.ids.empty()||*c.cancel)throw runtime_error("摘要无效或已取消");
             summary=reply.text;
@@ -371,7 +399,53 @@ void activate(Context& c){
             }
         }
         c.budget=history.ledger;
+        c.onBackground=[](Context& ctx,const string& id,bool local){
+            try{
+                if(history.session!=ctx.session)throw runtime_error("会话已切换");
+                history.save(ctx,{{"event","job_watch"},{"jobId",id},{"local",local}});
+            }catch(const std::exception&){
+                ctx.emit("任务 "+id+" 已启动，无法登记完成通知。请用 /jobs 查看，勿重跑。\n");
+            }
+        };
     }
+}
+bool pendingJobs(const Context& c){
+    return !c.safe&&!c.child&&c.state.value("trusted",false)&&history.session==c.session&&!history.watching.empty();
+}
+bool deliverJobs(Context& c,bool restoring){
+    if(!pendingJobs(c)||history.pending())return false;
+    for(auto it=history.watching.begin();it!=history.watching.end();){
+        auto [id,local]=*it++;
+        json result;
+        try{result=backgroundStatus(c,id,local);}
+        catch(const std::exception&){
+            // A record can be briefly unavailable during atomic replacement.
+            if(restoring)c.emit("后台任务 "+id+" 暂时无法核验，请用 /jobs 检查，勿重跑。\n");
+            continue;
+        }
+        string state=result.at("state");
+        if(state=="running"||state=="stopping"){
+            if(restoring)c.emit("后台任务 "+id+" · "+state+" · /jobs logs "+id+"\n");
+            continue;
+        }
+        if(result.contains("exitCode"))state+=" · 退出码 "+result.at("exitCode").dump();
+        if(state=="lost")state+=" · 请核对现场，勿重跑";
+        try{
+            // Commit the receipt before displaying. No raw output enters the journal.
+            history.save(c,{{"event","job_done"},{"jobId",id},{"result",state}});
+        }catch(const std::exception&){
+            c.emit("无法记录后台任务通知，请检查会话目录，稍后用 /jobs 核对。\n");
+            return false;
+        }
+        string notice="后台任务结果 "+id+" · "+state+"\n";
+        for(string stream:{"out","err"})if(result.contains(stream)){
+            auto sample=clean(scrub(c,result.at(stream).get<string>()));
+            for(char& ch:sample)if((unsigned char)ch<32||ch==127)ch=' ';
+            notice+="std"+stream+" 节选 · "+sample+"\n";
+        }
+        c.emit(notice);
+    }
+    return pendingJobs(c);
 }
 void restoreReport(Context& c){
     activate(c);
@@ -411,10 +485,12 @@ void restoreReport(Context& c){
         if(tip.contains("skills")&&tip.at("skills")!=versions(c))c.emit("Skill 变化 "+tip.at("skills").dump()+" → "+versions(c).dump()+"\n");
         c.emit(agentStatus(c)+"\n");
     }
+    deliverJobs(c,true);
 }
 void deliver(Context& c){
     activate(c);
     history.recover(c);
+    deliverJobs(c);
     auto extra=agentMessages(c);
     if(!extra.empty()){
         history.user(c,extra,true);
@@ -444,6 +520,8 @@ void duplicate(Context& c,string source,string id,string node){
     }
     for(auto it=path.rbegin();it!=path.rend();++it){
         auto e=copy.tree.at(*it);
+        if(e.value("event","")=="job_watch"||e.value("event","")=="job_done")continue;
+        e.erase("jobIds");
         e.erase("archived");
         next.apply(dest,e);
         next.parent=next.id;
@@ -472,9 +550,9 @@ static void contextPreview(Context& current,bool prompt,const string& arg){
     // A preview must not acknowledge a changed rule or publish a prefix.
     auto c=current;
     initRuntime(c);
-    auto tools=catalog(c);
+    SkillText skills;
+    auto tools=catalog(c,&skills);
     auto core=corePrompt(c,tools);
-    auto skills=c.state.value("trusted",false)?skillText(c):SkillText{};
     auto plan=history.prefix;
     plan.prepare(c,core,skills,tools,versions(c),history.messages);
     auto estimate=[&](const json& j){return history.estimate(j);};

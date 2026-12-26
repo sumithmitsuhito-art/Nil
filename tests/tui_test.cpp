@@ -47,8 +47,56 @@ static int frames(){
     });
     return 0;
 }
+static void typingTest(){
+    auto check=[](bool ok){if(!ok)throw std::runtime_error("stream pacing");};
+    View view;
+    auto& flow=view.flow;auto& log=view.log;
+    W sample=L"👩‍💻中文e\u0301一次到达的整段内容不会整段跳出。";
+    flow.push("assistant",sample);
+    check(flow.advance(log,100)==16&&log.lines.back().text==L"👩‍💻");
+    check(flow.advance(log,105)==11&&log.lines.back().text==L"👩‍💻");
+    flow.write(log,"usage",L"结束",106);
+    for(int now=116;now<=244;now+=16)flow.advance(log,now);
+    check(log.lines.size()==2&&log.lines.front().text==sample&&log.lines.back().text==L"结束");
+    flow.push("thinking",L"隐藏思考");log.thinking=false;
+    check(flow.advance(log,300)==INFINITE&&log.lines.back().text==L"隐藏思考");
+    flow.push("assistant",W(5000,L'文'));
+    check(flow.advance(log,400)==INFINITE&&log.lines.back().text.size()==5000);
+    flow.push("assistant",L"尾部");
+    flow.write(log,"tool_start",L"执行",401);
+    check(log.lines.back().text==L"执行"&&log.lines[log.lines.size()-2].text.size()==5002);
+    W expected;
+    for(int i=0;i<150;++i){
+        auto burst=i%3?L"字":L"🙂同时追加";
+        expected+=burst;flow.push("assistant",burst);flow.advance(log,500+i*5);
+    }
+    flow.advance(log,1400);
+    check(log.lines.back().text==expected);
+    View home;
+    home.surface.welcome={L"@    文件",L"Ctrl+R  历史",L"/jobs   查看后台任务",L"/resume 继续会话"};
+    home.state={"D:/work/中文","deepseek-v4-pro","high","","0 tokens",true};
+    for(int w=12;w<135;++w){
+        auto f=home.draw(w,24);
+        for(auto& row:f.rows)check(width(plain(row))<=w);
+        if(w==112)std::cout<<utf(transcript(f));
+    }
+    home.log.add("user",L"任务");
+    check(transcript(home.draw(112,24)).find(L"常用操作")==W::npos);
+}
 int main(int argc,char** argv){
     if(argc==2&&string(argv[1])=="--frames")return frames();
+    if(argc==2&&string(argv[1])=="--typing"){typingTest();return 0;}
+    if(argc==4&&string(argv[3])=="--stream-fixture"){
+        nil::Tui ui([]{});
+        ui.write("STREAM-READY\n");
+        string line;
+        while(ui.read(line)&&line!="/quit"){
+            ui.busy(true);
+            ui.stream("首字到达后逐步显示一整句中文，持续输出直到末尾。","assistant");
+            ui.write("STREAM-END\n","usage");
+        }
+        return 0;
+    }
     {
         View v;
         auto& panel=v.skillsPanel;

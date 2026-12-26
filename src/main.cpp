@@ -70,7 +70,7 @@ struct Console {
         return !w.empty()||!cancelled;
     }
 };
-static const char* help=R"(Nil 0.9.3   Windows / DeepSeek Messages
+static const char* help=R"(Nil 0.9.4   Windows / DeepSeek Messages
 nil [--cwd DIR] [--safe] [--plain] [--trust] [--no-session | --continue | --resume [ID]] [任务]
 nil [-p | --json] [--trust] [--cwd DIR] 任务
 nil doctor | --storage | --version | --help
@@ -92,6 +92,7 @@ nil doctor | --storage | --version | --help
 @ 补全路径，Ctrl+R 搜索输入历史，Ctrl+P 展开或折叠大段粘贴
 /skills 管理技能  /skills list  /skill ID  /agents  /jobs  /terminal  /diff  !命令  /quit
 /jobs run --background --timeout 秒 -- 命令    /jobs keep|unkeep|attach|logs|status|stop ID
+后台完成通知只回发起会话。/resume ID 核对未完成任务，/jobs logs ID 查看输出。
 /ui 预览主界面  /ui list  /ui ID  /ui back  /ui reset   F6 热切换   F12 应急视图
 /ui run ID  明确授权并运行受信任的原生界面（本机可执行程序，可见普通屏幕内容）
 )";
@@ -166,7 +167,7 @@ int cli(int argc,wchar_t** argv){
             std::cout<<storageReport(c);return 0;
         }
         if(a=="--help"||a=="--version"){
-            std::cout<<(a=="--help"?help:"Nil 0.9.3\n")<<(c.root/"data").u8string()<<"\n";return 0;
+            std::cout<<(a=="--help"?help:"Nil 0.9.4\n")<<(c.root/"data").u8string()<<"\n";return 0;
         }else if(a=="--cwd"&&i+1<argc)c.cwd=argv[++i];
         else if(a=="--plain")plain=true;
         else if(a=="--safe")c.safe=true;
@@ -214,6 +215,7 @@ int cli(int argc,wchar_t** argv){
     if(screen){
         screen->sources(pathSource(c.cwd,fs::u8path(project),c.root),[snapshot=c]{return projectInputs(snapshot);},rememberInput);
         c.display=[&](const string& s,const string& role){screen->write(s,role);};
+        c.streamText=[&](const string& s,const string& role){screen->stream(s,role);};
         c.progress=[&](string status){
             string info=usageFooter(c);
             if(temp)info+=" · 临时";
@@ -309,7 +311,9 @@ int cli(int argc,wchar_t** argv){
             line=std::exchange(first,string{});
             if(screen)screen->write(line+"\n","user");
         }else if(screen){
-            if(!screen->read(line))break;
+            std::function<bool()> poll;
+            if(pendingJobs(c))poll=[&]{return deliverJobs(c);};
+            if(!screen->read(line,false,false,std::move(poll)))break;
         }
         else{
             c.emit(c.state.value("ui",json::object()).value("prompt","> "));

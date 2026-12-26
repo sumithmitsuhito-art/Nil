@@ -27,7 +27,9 @@ struct Context {
     std::shared_ptr<std::atomic_bool> cancel=std::make_shared<std::atomic_bool>(false);
     std::function<void(string)> emit;
     std::function<void(const string&,const string&)> display;
+    std::function<void(const string&,const string&)> streamText;
     std::function<void(string)> progress;
+    std::function<void(Context&,const string&,bool)> onBackground;
     // UI validation is deliberately separate from conversation/tool events.
     std::function<void(const json&)> checkUi;
     std::function<void(const fs::path&,const json&)> prepareUi;
@@ -42,11 +44,15 @@ ProcResult process(const fs::path& cwd, const std::vector<string>& args, string 
 int watchJob(string id);
 void initRuntime(Context&);
 void reportKeptJobs(Context&);
+json backgroundStatus(const Context&,const string& id,bool local);
+bool pendingJobs(const Context&);
+bool deliverJobs(Context&,bool restoring=false);
 json runtimeTools(Context&);
 json runtimeCall(Context&,const string&,const json&);
 bool runtimeCommand(Context&,const string&);
 void initSkills(Context&,json* initialViews=nullptr);
-json skillTools(Context&);
+struct SkillText;
+json skillTools(Context&,SkillText* instructions=nullptr);
 json skillCall(Context&,const string&,const json&);
 bool skillCommand(Context&,const string&);
 string skillPrompt(Context&);

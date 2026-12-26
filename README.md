@@ -1,12 +1,17 @@
 # Nil
 
-**Windows x64 · C++17 · DeepSeek · v0.9.3 开发版**
+**Windows x64 · C++17 · DeepSeek · v0.9.4 开发版**
 
 Nil 是在项目目录里运行的终端编程助手。它能读改文件、调用 Git Bash、查询网页、派发子任务，把重复流程保存成独立的 Git 仓库。你可以在同一会话里测试、加载或回退自己写的 Skill。
 
 核心只有八个入口，分别是 `read`、`bash`、`edit`、`write`、`websearch`、`webfetch`、`subagent` 和 `skill`。只接 DeepSeek。扩展能力统一由 Skill 提供，没有 MCP、插件市场或多供应商路由。
 
 [快速构建](#从源码开始) · [使用手册](docs/Usage.md) · [开发交接](AGENTS.md) · [已知限制](docs/Nil-Status.md) · [安全边界](SECURITY.md) · [许可证](LICENSE)
+
+## v0.9.4 更新
+
+- 运行长命令后可以切换会话。回到发起会话时，Nil 检查实际状态并补发尚未显示的[后台任务通知](docs/Usage.md#接收后台任务通知)。分叉和克隆不会重新执行命令。
+- 全屏工作台重新排列了项目、模型、输入和快捷键。流式回答与思考按帧逐步显示，突发输出会加快追赶。`/usage` 分开显示首块和首字耗时。[查看测量方法与限制](docs/Performance.md)
 
 ## 从源码开始
 
@@ -44,7 +49,7 @@ ctest --test-dir build -C Release --output-on-failure
 
 程序目录内的 `runtime\git\` 和 `nil.exe` 要一起保留。运行后会产生 `data\`，它可能包含敏感的历史、代码片段和命令日志。迁移时先停止在运行的任务并退出，再复制整个目录。不要只复制 exe。
 
-## 先试三个动作
+## 常用操作
 
 | 想做什么 | 在 Nil 中操作 |
 |---|---|

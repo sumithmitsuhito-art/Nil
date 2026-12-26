@@ -44,9 +44,10 @@ public:
     void prepare(std::unique_ptr<ViewPeer>,const nlohmann::json& manifest);
     void onViewFailure(std::function<void(const std::string&,const std::string&)>);
     bool skills(const nlohmann::json& catalog,std::string& command,const std::string& feedback={});
-    bool read(std::string& line,bool hidden=false,bool modal=false);
+    bool read(std::string& line,bool hidden=false,bool modal=false,std::function<bool()> poll={});
     void update(const TuiStatus&);
     void write(const std::string& text,const std::string& role="system");
+    void stream(const std::string& text,const std::string& role);
     void busy(bool running);
 };
 }

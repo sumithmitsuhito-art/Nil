@@ -19,7 +19,7 @@ struct Window {
     Handle input,output,app;
     DWORD pid=0;
     string greeting;
-    Window(const fs::path& exe,const fs::path& cwd){
+    Window(const fs::path& exe,const fs::path& cwd,std::wstring args=L"--no-session"){
         Handle read,write;
         check(CreatePipe(&read.h,&input.h,nullptr,65536)&&CreatePipe(&output.h,&write.h,nullptr,65536)&&
               SetHandleInformation(read.h,HANDLE_FLAG_INHERIT,HANDLE_FLAG_INHERIT)&&
@@ -28,7 +28,7 @@ struct Window {
         si.dwFlags=STARTF_USESTDHANDLES;
         si.hStdInput=read.h;si.hStdError=si.hStdOutput=write.h;
         PROCESS_INFORMATION pi{};
-        auto cmd=L"\""+exe.wstring()+L"\" --plain --trust --no-session";
+        auto cmd=L"\""+exe.wstring()+L"\" --plain --trust "+args;
         check(CreateProcessW(exe.c_str(),cmd.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW,nullptr,cwd.c_str(),&si,&pi),"start CLI");
         CloseHandle(pi.hThread);
         app.h=pi.hProcess;pid=pi.dwProcessId;
@@ -55,7 +55,8 @@ struct Window {
     json jobs(const string& args){
         send("/jobs "+args);
         auto s=receive();
-        auto j=json::parse(s,nullptr,false);
+        auto begin=s.find('{');
+        auto j=json::parse(begin==string::npos?s:s.substr(begin),nullptr,false);
         check(!j.is_discarded()&&j.at("ok")==true,args+": "+s);
         return j;
     }
@@ -72,6 +73,57 @@ struct Window {
         check(GetExitCodeProcess(app.h,&code)&&code==(crash?42:0),"CLI exit");
     }
 };
+static string readFile(const fs::path& path){
+    std::ifstream f(path);
+    check(bool(f),"missing fixture");
+    return string(std::istreambuf_iterator<char>(f),{});
+}
+static void sessionRecovery(const fs::path& exe,const fs::path& project){
+    fs::create_directories(project/".git");
+    auto secondRoot=project.parent_path()/"second-app";
+    fs::create_directory(secondRoot);
+    fs::copy_file(exe,secondRoot/"nil.exe");
+    fs::copy(exe.parent_path()/"runtime",secondRoot/"runtime",fs::copy_options::recursive);
+    Window w(exe,project,L"");
+    auto command=[&](string line){w.send(line);return w.receive();};
+    auto description=command("/session");
+    auto session=description.substr(0,description.find(' '));
+    auto task=w.jobs("run --background --timeout 15 -- echo once >> actions; while [[ ! -f release ]]; do sleep 0.05; done; echo LOCAL-ONLY; exit 9");
+    string id=task.at("jobId");
+    check(task.at("state")=="running","job not running");
+    {
+        Window isolated(secondRoot/"nil.exe",project,L"");
+        check(isolated.jobs("list").at("jobs").empty(),"jobs crossed app roots");
+        isolated.send("/sessions");
+        check(isolated.receive().find(session)==string::npos,"sessions crossed app roots");
+        isolated.close();
+    }
+    auto fork=command("/fork 1");
+    check(fork.find(id)==string::npos&&fork.find("副本")!=string::npos,"fork inherited watch or failed: "+fork);
+    auto resumed=command("/resume "+session);
+    check(resumed.find(id)!=string::npos&&resumed.find("running")!=string::npos,"no live status: "+resumed);
+    check(command("/clone").find("副本")!=string::npos,"clone failed");
+    std::ofstream(project/"release")<<"go";
+    check(w.jobs("wait "+id).at("exitCode")==9,"wrong result");
+    check(command("/session").find(id)==string::npos,"clone took notification");
+    w.close();
+    std::wstring resume=L"--resume "+fs::u8path(session).wstring();
+    Window second(exe,project,resume);
+    auto notice="后台任务结果 "+id;
+    auto& s=second.greeting;
+    check(s.find(notice)!=string::npos&&s.find(notice)==s.rfind(notice)&&s.find("退出码 9")!=string::npos&&
+          s.find("LOCAL-ONLY")!=string::npos,"missing completion: "+s);
+    second.send("/tree 1");second.receive();
+    second.send("/export confirm notes.md");second.receive();
+    second.close();
+    Window third(exe,project,resume);
+    check(third.greeting.find(notice)==string::npos,"duplicate notification");
+    third.close();
+    auto journal=readFile(exe.parent_path()/"data/sessions"/(session+".jsonl"));
+    check(journal.find("job_done")!=string::npos&&journal.find("job_done")==journal.rfind("job_done")&&
+          journal.find("LOCAL-ONLY")==string::npos&&readFile(project/"notes.md").find(id)==string::npos,"journal or export leak");
+    check(readFile(project/"actions")=="once\n","job replayed");
+}
 struct Task {
     string id;
     Handle probe,watch;
@@ -174,9 +226,10 @@ int wmain(int argc,wchar_t** argv) try {
         for(int i=0;i<600;++i){std::cout<<"out"<<std::endl;std::cerr<<"err"<<std::endl;Sleep(50);}
         return 0;
     }
-    check(argc==2,"nil path");
+    bool sessions=argc==3&&std::wstring(argv[2])==L"--sessions";
+    check(argc==2||sessions,"nil path");
     _wputenv_s(L"DEEPSEEK_API_KEY",L"");
-    auto base=fs::current_path()/("jobs-"+std::to_string(GetTickCount64()));
+    auto base=fs::current_path()/("jobs-"+std::to_string(GetCurrentProcessId())+"-"+std::to_string(GetTickCount64()));
     check(fs::create_directory(base),"test directory");
     fs::path source=argv[1],app=base/"app",exe=app/"nil.exe";
     fs::create_directories(app/"runtime/git/tmp");
@@ -185,10 +238,11 @@ int wmain(int argc,wchar_t** argv) try {
         fs::create_directories(app/dir);
         for(auto& f:fs::directory_iterator(source.parent_path()/dir)){
             auto name=f.path().filename();
-            if(name=="bash.exe"||name=="git.exe"||name.extension()==".dll")
+            if(name=="bash.exe"||name=="git.exe"||name=="sleep.exe"||name.extension()==".dll")
                 fs::copy_file(f.path(),app/dir/name);
         }
     }
+    if(sessions){sessionRecovery(exe,base/"project");return 0;}
     for(bool crash:{false,true}){
         auto project=base/(crash?L"异常 退出":L"正常 退出");
         fs::create_directories(project/".git");

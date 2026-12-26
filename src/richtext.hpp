@@ -244,19 +244,22 @@ struct Log {
         bool status=role=="tool_ok"||role=="tool_fail";
         if(detail&&!details)return;
         W indent(pad,' ');
-        if(l.first&&!status){
+        if(l.first&&!status&&role!="usage"){
             if(!compact&&!cache.empty()&&!detail&&role!="usage")cache.emplace_back();
             int labelRoom=max(1,cols-pad-1);
             W label=role=="user"?sky+clip(userLabel,labelRoom):role=="assistant"?mint+clip(assistantLabel,labelRoom):
                 thought?muted+(thinking?L"思考":L"思考 · 已折叠"):
                 role=="tool"||role=="tool_start"?gold+clip(toolLabel,cols>=30?max(1,labelRoom-20):labelRoom):
                 detail?muted+(role=="tool_input"?L"参数":L"结果"):
-                role=="usage"?sky+L"本次用量":role=="error"?red+L"错误":muted+L"系统";
+                role=="error"?red+L"错误":muted+L"系统";
             W hint=thought?L"Ctrl+T":role=="tool_start"?L"Ctrl+O":L"";
             W action=thought?(thinking?L"折叠":L"展开"):(details?L"折叠详情":L"展开详情");
             if(!hint.empty()&&cols>=30)label+=muted+L"   "+hint+L" "+action;
             if(thought&&!thinking&&cols<30)label=muted+L"思考 …";
-            cache.push_back(indent+bold+label);
+            W lead=indent;
+            if(!compact&&cols>=30&&(role=="assistant"||role=="user"))
+                lead=(role=="assistant"?mint:sky)+L" ▌ ";
+            cache.push_back(lead+bold+label);
         }
         if((thought&&!thinking)||(!complete&&l.text.empty()))return;
         if(role=="assistant")return rich::answer(cache,l.block,l.text,pad,cols);

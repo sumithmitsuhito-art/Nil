@@ -286,8 +286,109 @@ static void rulesTest(){
     expect(output.find("工具 0 个")!=string::npos&&output.find("root instructions")==string::npos);
     shutdownSkills(c);
 }
+// Compare just the work before transport. Both paths must produce identical JSON.
+static void prepareBench(){
+    Context c;
+    c.root=fs::current_path()/("prepare-"+std::to_string(GetTickCount64()));
+    expect(fs::create_directory(c.root));
+    fs::create_directories(c.root/"data/skills");
+    c.cwd=c.root;c.model="offline";c.state["trusted"]=true;
+    json index={{"entries",json::object()}};
+    for(int i=0;i<1000;++i)index["entries"]["demo-"+std::to_string(i)]={
+        {"scope","global"},{"priority",i<10?"P1":"P2"},{"description","offline"},{"revision",string(40,'a')}};
+    std::ofstream(c.root/"data/skills/index.json")<<index;
+    json messages=json::array();
+    for(int i=0;i<1024;++i)messages.push_back({{"role",i%2?"assistant":"user"},{"content",string(512,'x')}});
+    auto prepare=[&](bool shared){
+        SkillText skills;
+        auto tools=catalog(c,shared?&skills:nullptr);
+        if(!shared)skills=skillText(c);
+        json body={{"tools",std::move(tools)},{"system",skills.full()}};
+        if(shared)body["messages"].swap(messages);
+        else body["messages"]=messages;
+        auto wire=body.dump();
+        if(shared)body["messages"].swap(messages);
+        return wire;
+    };
+    auto reference=prepare(false);
+    std::vector<double> samples[2];
+    for(int i=0;i<55;i++)for(int n=0;n<2;n++){
+        int mode=(n+i)%2;
+        auto begin=steady_clock::now();
+        auto wire=prepare(mode!=0);
+        auto elapsed=duration<double,std::milli>(steady_clock::now()-begin).count();
+        expect(wire==reference&&messages.size()==1024);
+        if(i>=5)samples[mode].push_back(elapsed);
+    }
+    for(int i=0;i<2;++i){
+        auto& ms=samples[i];std::sort(ms.begin(),ms.end());
+        std::cout<<(i?"shared":"separate")<<" n=50 bytes="<<reference.size()
+                 <<" p50="<<(ms[24]+ms[25])/2<<" ms p95="<<ms[47]<<" ms\n";
+    }
+}
+static void jobSessionTest(){
+    Context c;
+    _wputenv_s(L"DEEPSEEK_API_KEY",L"");
+    wchar_t exe[32768];GetModuleFileNameW(nullptr,exe,32768);
+    c.root=fs::canonical(exe).parent_path();
+    c.session="job-session-"+std::to_string(GetTickCount64());
+    c.cwd=fs::current_path()/c.session;fs::create_directories(c.cwd/".git");
+    c.model="offline";c.thinking="high";c.state["trusted"]=true;
+    string shown;
+    c.emit=[&](string s){shown+=s;};
+    initData();initRuntime(c);initSkills(c);activate(c);
+    history.user(c,string(12000,'a'));
+    auto task=runtimeCall(c,"bash",{{"action","run"},{"background",true},{"timeoutMs",10000},
+        {"command","echo agent >> marker; while [[ ! -f go ]]; do sleep 0.05; done; echo RAW-OUTPUT; exit 6"}});
+    auto id=task.at("jobId").get<string>();
+    expect(pendingJobs(c)&&history.watching.count(id));
+    runtimeCommand(c,"/jobs run --background --timeout 10 -- echo LOCAL-SECRET; sleep 0.3");
+    expect(history.watching.size()==2);
+    history.user(c,"recent");
+    history.compact(c,"",[](const json& body,Stream& s){
+        expect(body.dump().find("LOCAL-SECRET")==string::npos);
+        s.text="旧摘要，后台仍在运行";s.blocks.push_back({{"type","text"},{"text",s.text}});
+        s.done=s.finalUsage=true;s.reason="end_turn";s.usage={{"input_tokens",1},{"output_tokens",1}};
+    },50,true);
+    auto original=c.session;
+    duplicate(c,original,original+"-fork",std::to_string(history.parent));
+    c.session+="-fork";activate(c);
+    std::ofstream(c.cwd/"go")<<"go";
+    expect(!pendingJobs(c)&&!deliverJobs(c)&&history.jobUpdates.empty());
+    bool denied=false;
+    try{runtimeCall(c,"bash",{{"action","status"},{"jobId",id}});}catch(const std::exception&){denied=true;}
+    expect(denied);
+    c.session=original;activate(c);
+    expect(runtimeCall(c,"bash",{{"action","wait"},{"jobId",id},{"waitMs",3000}}).at("exitCode")==6);
+    c.safe=true;shown.clear();restoreReport(c);expect(shown.find(id)==string::npos);
+    c.safe=false;shown.clear();restoreReport(c);
+    for(int i=0;i<100&&pendingJobs(c);++i){Sleep(15);deliverJobs(c);}
+    expect(!pendingJobs(c)&&history.jobUpdates.size()==1&&shown.find("后台任务结果 "+id)!=string::npos);
+    expect(shown.find("LOCAL-SECRET")!=string::npos&&shown.find("RAW-OUTPUT")!=string::npos);
+    history=Conversation{};shown.clear();restoreReport(c);
+    expect(shown.find("后台任务结果")==string::npos&&history.jobUpdates.size()==1);
+    int calls=0;
+    loop(c,"continue",[&](const json& body,Stream& s){
+        ++calls;
+        auto wire=body.dump();
+        expect(wire.find(id+" failed · 退出码 6")!=string::npos&&wire.find("LOCAL-SECRET")==string::npos&&
+               wire.find("RAW-OUTPUT")==string::npos);
+        s.text="done";s.blocks.push_back({{"type","text"},{"text","done"}});
+        s.reason="end_turn";s.done=s.finalUsage=true;s.usage={{"input_tokens",1},{"output_tokens",1}};
+    });
+    expect(calls==1&&history.jobUpdates.empty()&&!history.messages.empty());
+    conversationCommand(c,"/tree","2");
+    history=Conversation{};shown.clear();restoreReport(c);
+    expect(!pendingJobs(c)&&history.jobUpdates.empty()&&shown.find("后台任务结果")==string::npos);
+    std::ifstream marker(c.cwd/"marker");string line;
+    expect(bool(std::getline(marker,line))&&line=="agent"&&!std::getline(marker,line));
+    shutdownSkills(c);
+}
 int wmain(int argc,wchar_t** argv){
     try{
+        if(argc==3&&std::wstring(argv[1])==L"--nil-watch")return watchJob(fs::path(argv[2]).u8string());
+        if(argc>1&&std::wstring(argv[1])==L"--prepare"){prepareBench();return 0;}
+        if(argc>1&&std::wstring(argv[1])==L"--jobs"){jobSessionTest();return 0;}
         if(argc>1&&std::wstring(argv[1])==L"--rules"){rulesTest();return 0;}
         if(argc>1&&std::wstring(argv[1])==L"--budget"){budgetTest();return 0;}
         if(argc>1&&std::wstring(argv[1])==L"--models"){modelTest();return 0;}
@@ -342,7 +443,8 @@ int wmain(int argc,wchar_t** argv){
         };
         expect(loop(c,"test",fake)=="完成"&&request==2);
         expect(c.state.at("tokens")==210&&c.state["meter"]["hit"]==160);
-        expect(c.state["meter"]["turn"]["requests"]==2&&c.state["meter"]["last"].contains("firstMs"));
+        expect(c.state["meter"]["turn"]["requests"]==2&&c.state["meter"]["last"].contains("firstMs")&&
+               c.state["meter"]["last"].contains("firstTextMs"));
         expect(logs["thinking"]=="先检查\n"&&logs["assistant"]=="完成");
         expect(logs["tool_input"].find("你好")!=string::npos&&logs["tool_result"].find("bytes")!=string::npos);
         expect(logs["tool_ok"].find("write")!=string::npos&&logs["tool_fail"].find("unknown")!=string::npos);

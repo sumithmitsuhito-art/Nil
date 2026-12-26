@@ -35,7 +35,9 @@ static string usageLine(const json& m){
            (m.value("noCache",0)?"":" ("+std::to_string(m.value("hit",0LL))+"，未命中 "+
                 std::to_string(m.value("input",0LL)-m.value("hit",0LL))+")")+
            " · "+fee(m)+(m.contains("firstMs")&&m.value("requests",0)==1?
-                " · 首块 "+std::to_string(m.value("firstMs",0LL))+" ms":"");
+                " · 首块 "+std::to_string(m.value("firstMs",0LL))+" ms":"")+
+           (m.contains("firstTextMs")&&m.value("requests",0)==1?
+                " · 首字 "+std::to_string(m.value("firstTextMs",0LL))+" ms":"");
 }
 string usageFooter(const Context& c){
     string tokens=std::to_string(c.state.value("tokens",0LL))+" tokens"+(c.budget?c.budget->footer():"");
@@ -94,6 +96,7 @@ static int recordUsage(Context& c,const Stream& stream,bool summary,bool interru
     double seconds=duration<double>(steady_clock::now()-stream.begin).count();
     json row={{"input",miss+hit},{"output",out},{"hit",hit},{"write",write},{"seconds",seconds},{"requests",1}};
     if(stream.firstBlock>=0)row["firstMs"]=static_cast<long long>(stream.firstBlock*1000);
+    if(stream.firstText>=0)row["firstTextMs"]=static_cast<long long>(stream.firstText*1000);
     if(!u.contains("cache_read_input_tokens")||!u.contains("cache_creation_input_tokens"))row["noCache"]=1;
     if((!pro&&!flash)||row.contains("noCache"))row["unpriced"]=1;
     else row["yuan"]=(hit*(pro?0.15:0.02)+miss*(pro?4.5:1.)+out*(pro?13.5:4.))*(peak?2.:1.)/1000000.;

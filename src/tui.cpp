@@ -2,6 +2,7 @@
 #include "ui_spec.hpp"
 #include <windows.h>
 #include <algorithm>
+#include <chrono>
 #include <condition_variable>
 #include <cwctype>
 #include <deque>
@@ -179,6 +180,66 @@ constexpr Command commands[]={
 
 #include "richtext.hpp"
 
+// Only the producer inbox is shared with the transport. Parsing Markdown,
+// painting the console and talking to a native view never hold its mutex.
+struct Typewriter {
+    using Time=ULONGLONG;
+    static constexpr Time frame=16,tail=128;
+    struct Part {string role;W text;};
+    std::mutex gate;
+    std::deque<Part> inbox;
+    W pending,usage;
+    string role;
+    Time due=0,deadline=0;
+    bool push(const string& kind,W text){
+        if(text.empty())return false;
+        std::lock_guard lock(gate);
+        bool wake=inbox.empty();
+        if(!wake&&inbox.back().role==kind)inbox.back().text+=text;
+        else inbox.push_back({kind,std::move(text)});
+        return wake;
+    }
+    void flush(Log& log){
+        if(!pending.empty()){log.add(role,pending);pending.clear();}
+        if(!usage.empty()){log.add("usage",usage);usage.clear();}
+        role.clear();due=deadline=0;
+    }
+    void collect(Log& log,Time now){
+        std::deque<Part> parts;
+        {std::lock_guard lock(gate);parts.swap(inbox);}
+        for(auto& part:parts){
+            if(role!=part.role||!usage.empty())flush(log);
+            role=part.role;
+            pending+=part.text;
+            deadline=now+tail;
+        }
+    }
+    void write(Log& log,const string& kind,const W& text,Time now){
+        collect(log,now);
+        if(kind=="usage"&&!pending.empty()){usage+=text;return;}
+        flush(log);log.add(kind,text);
+    }
+    DWORD advance(Log& log,Time now){
+        collect(log,now);
+        if(pending.empty())return INFINITE;
+        if(now<due)return DWORD(due-now);
+        // First cluster immediately. Spread bursts across the remaining frames,
+        // increasing the step with backlog and catching up after a slow paint.
+        if(now>=deadline||pending.size()>4096||(!log.thinking&&role=="thinking")){
+            flush(log);return INFINITE;
+        }
+        size_t frames=1+(deadline-now-1)/frame;
+        int take=due?int((pending.size()+frames-1)/frames):1;
+        int end=0;
+        while(end<take)end=next(pending,end);
+        log.add(role,pending.substr(0,end));pending.erase(0,end);
+        due=now+frame;
+        if(!pending.empty())return DWORD(frame);
+        if(!usage.empty())flush(log);
+        return INFINITE;
+    }
+};
+
 struct Frame{
     vector<W> rows;
     int x=0,y=0,historyEnd=0,statusStart=0,inputStart=0;
@@ -290,6 +351,7 @@ struct View {
     }
     TuiStatus state;
     Log log;
+    Typewriter flow;
     Draft draft,saved,stash;
     vector<W> history;
     std::deque<W> queue;
@@ -404,7 +466,7 @@ struct View {
         if(!modal&&!answer.empty()){
             if((history.empty()||history.back()!=answer)&&(!remember||remember(utf(answer))))history.push_back(answer);
             if(history.size()>200)history.erase(history.begin());
-            log.add("user",answer);
+            flow.write(log,"user",answer,GetTickCount64());
             pause=answer==L"/auth"||answer==L"/auth temp";
         }
         log.anchor=-1;
@@ -663,16 +725,17 @@ struct View {
             activity=W(1,L"◐◓◑◒"[(ms/200)%4])+L" "+activity+L" "+to_wstring(ms/1000)+L"s";
         }
         activity=clip(activity,max(4,w/3));
-        W right=activity;
-        if(w>=44)right=clip(model,w/3)+(w>=62&&!level.empty()?L" · "+clip(level,8):L"")+L"    "+right;
+        W identity;
+        if(w>=44&&!model.empty())identity=clip(model,w/3)+(w>=62&&!level.empty()?L" · "+clip(level,8):L"")+L"   ";
         auto title=clip(skin.title,min(16,max(3,w/4)));
-        int space=w-2*margin-width(title)-width(right);
+        int space=w-2*margin-width(title)-width(identity)-width(activity);
+        if(space<1){space+=width(identity);identity.clear();}
         if(space>=9){
             if(width(path)>space-5)path=L"…"+path.substr(path.find_last_of(L"\\/")+1);
-            path=L"   "+clip(path,space-5);
+            if(!path.empty())path=L"  /  "+clip(path,space-6);
         }else path.clear();
-        f.rows[0]=panel+gap+mint+bold+title+L"\x1b[22m"+ink+path+
-            W(max(0,space-width(path)),' ')+ (running?gold:mint)+right;
+        f.rows[0]=panel+gap+mint+bold+title+L"\x1b[22m"+muted+path+
+            W(max(0,space-width(path)),' ')+ink+identity+(running?gold:mint)+activity;
         W prompt=skin.prompt;
         if(prompt.empty()||prompt==L"nil> "||modal)prompt=hidden?L"密钥  ":L"› ";
         if(searching)prompt=L"历史 › ";
@@ -724,12 +787,26 @@ struct View {
         int end=max(0,int(log.cache.size())-log.page);
         int top=log.anchor<0?end:min(log.anchor,end);
         for(int n=0;n<log.page&&top+n<int(log.cache.size());++n)f.rows[1+n]=log.cache[top+n];
-        if(!end&&log.page>=5+int(skin.welcome.size()+log.cache.size())&&!skin.welcome.empty()&&!modal&&!running&&!selecting()){
-            int y=3+int(log.cache.size());
-            f.rows[y]=gap+mint+clip(L"从这里开始",w-margin);
-            int i=0;
-            for(auto& s:skin.welcome)
-                f.rows[y+2+i++]=gap+muted+clip(s,w-margin);
+        bool welcome=!skin.welcome.empty()&&!modal&&!running&&!selecting()&&opts.empty()&&!end&&
+            std::all_of(log.lines.begin(),log.lines.end(),[](auto& line){return line.role=="system";});
+        if(welcome){
+            int columns=w>=84&&!skin.compact&&skin.welcome.size()>=4?2:1;
+            int rows=(int(skin.welcome.size())+columns-1)/columns;
+            int available=log.page-int(log.cache.size());
+            if(available>=rows+4){
+                int colWidth=min(columns==2?38:44,w-2*margin);
+                W inset(max(margin,(w-columns*colWidth)/2),' ');
+                int y=1+int(log.cache.size())+max(1,(available-rows-2)/3);
+                f.rows[y]=inset+mint+bold+clip(L"常用操作",colWidth);
+                for(int i=0;i<int(skin.welcome.size());++i){
+                    auto& row=f.rows[y+2+i/columns];
+                    auto item=clip(skin.welcome[i],colWidth-1);
+                    auto split=item.find(L' ');
+                    if(i%columns==0)row=inset;
+                    row+=sky+item.substr(0,split)+muted+(split==W::npos?L"":item.substr(split));
+                    if(columns==2&&i%2==0)row+=W(colWidth-width(item),' ');
+                }
+            }
         }
         int offset=max(0,choice-popup+1);
         for(int i=0;i<popup;++i){
@@ -783,7 +860,8 @@ struct View {
             bool empty=input.empty();
             if(empty)s=clip(hidden?L"输入已隐藏":modal?L"请输入回复":searching?L"输入关键词搜索历史":running?
                 L"继续输入，Enter 排队…":L"输入任务，/ 查找命令，@ 引用路径…",cols);
-            f.rows[edit+n]=panel+gap+mint+(n?W(width(prompt),' '):prompt)+(empty?muted:ink)+s;
+            W lead=margin==2&&!modal&&!hidden?mint+L"▏ ":gap;
+            f.rows[edit+n]=panel+lead+mint+(n?W(width(prompt),' '):prompt)+(empty?muted:ink)+s;
         }
         f.y=edit+cursor-start;f.x=margin+width(prompt)+width(input.substr(rows[cursor].begin,pos-rows[cursor].begin));
         W help=modal?L"Enter 确认   Esc 取消":running?L"Esc 中断   Enter 排队   Ctrl+J 换行":
@@ -796,6 +874,24 @@ struct View {
                 L"  ↑↓ 选择   Tab/Enter 插入   Esc 取消";
         }
         f.rows.back()=gap+(note.empty()?muted:gold)+clip(note.empty()?flags+help:note,w-margin);
+        if(!modal&&note.empty()&&flags.empty()&&!draft.lines&&!selecting()&&opts.empty()&&w>=40){
+            W keys=gap;
+            int left=w-2*margin;
+            auto hint=[&](W key,W label){
+                int n=width(key)+1+width(label);
+                if(n>left)return;
+                keys+=sky+key+muted+L" "+label;
+                left-=n;
+                if(left>=3){keys+=L"   ";left-=3;}
+            };
+            if(running)hint(L"Esc",L"中断");
+            hint(L"Enter",running?L"排队":L"发送");hint(L"Ctrl+J",L"换行");
+            if(!running)hint(L"Ctrl+R",L"历史");
+            else{hint(L"Ctrl+T",L"思考");hint(L"Ctrl+O",L"工具");}
+            hint(L"F6",L"界面");hint(L"F12",L"应急");
+            if(!running)hint(L"Ctrl+D",L"退出");
+            f.rows.back()=keys;
+        }
         return f;
     }
     Frame draw(int w,int h){
@@ -972,8 +1068,9 @@ struct Tui::Impl:screen::View {
             }
             if(!waiting||skillsPanel.done)ready.notify_one();
             // Quiet declarative screens wait for user input or a producer event.
-            delay=INFINITE;
-            if(!burst.empty())delay=16;
+            delay=flow.advance(log,now);
+            if(log.changed)dirty=true;
+            if(!burst.empty())delay=std::min<DWORD>(delay,16);
             if(!pasting&&!marker.empty())delay=std::min<DWORD>(delay,46);
             if(mention>=0&&matches.empty())delay=std::min<DWORD>(delay,500);
             if(running)delay=std::min<DWORD>(delay,DWORD(200-now%200));
@@ -1059,7 +1156,10 @@ void Tui::busy(bool running){
 void Tui::write(const std::string& text,const std::string& role){
     auto w=screen::wide(text);
     std::lock_guard lock(p->mu);
-    p->log.add(role,w);p->repaint();
+    p->flow.write(p->log,role,w,GetTickCount64());p->repaint();
+}
+void Tui::stream(const std::string& text,const std::string& role){
+    if(p->flow.push(role,screen::wide(text))&&p->wake)SetEvent(p->wake);
 }
 bool Tui::skills(const nlohmann::json& catalog,std::string& command,const std::string& feedback){
     std::unique_lock lock(p->mu);
@@ -1072,7 +1172,7 @@ bool Tui::skills(const nlohmann::json& catalog,std::string& command,const std::s
     if(command.empty()||p->quit){ui={};p->repaint();return false;}
     return true;
 }
-bool Tui::read(std::string& line,bool hidden,bool modal){
+bool Tui::read(std::string& line,bool hidden,bool modal,std::function<bool()> poll){
     std::unique_lock lock(p->mu);
     if(!active()||p->quit)return false;
     p->pause=false;p->running=false;p->waiting=true;p->repaint();p->ready.notify_all();
@@ -1084,7 +1184,14 @@ bool Tui::read(std::string& line,bool hidden,bool modal){
     }else if(!p->queue.empty()){
         p->receive(std::move(p->queue.front()));p->queue.pop_front();
     }
-    p->ready.wait(lock,[&]{return !p->waiting||p->quit;});
+    auto done=[&]{return !p->waiting||p->quit;};
+    while(poll&&!p->ready.wait_for(lock,std::chrono::milliseconds(400),done)){
+        // Poll on the session thread. Emitting a notice takes the UI lock again.
+        lock.unlock();
+        if(!poll())poll={};
+        lock.lock();
+    }
+    p->ready.wait(lock,done);
     if(p->modal){p->draft=std::move(p->saved);p->modal=p->hidden=false;p->repaint();}
     if(p->quit)return false;
     line=screen::utf(p->answer);p->answer.clear();

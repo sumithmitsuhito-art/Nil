@@ -223,6 +223,33 @@ int wmain(int argc,wchar_t** argv)try{
     if(std::wstring(argv[2])==L"--idle"){idle(exe);return 0;}
     fs::copy(argv[2],app/"ui-pulse",fs::copy_options::recursive);
     {
+        ConsoleTest t;
+        t.start(fs::path(argv[1]).parent_path()/"nil_tui.exe",L"--stream-fixture");
+        t.expect("STREAM-READY");
+        auto begin=steady_clock::now();
+        t.send("go\r");t.expect("首");
+        auto first=steady_clock::now();
+        t.expect("STREAM-END");
+        auto end=steady_clock::now();
+        std::cout<<"ConPTY synthetic burst, submit to first glyph "<<duration<double,std::milli>(first-begin).count()
+                 <<" ms, through usage "<<duration<double,std::milli>(end-begin).count()<<" ms\n";
+        {
+            std::lock_guard lock(t.mu);
+            auto sample=t.data.substr(t.offset);
+            check(sample.find("末尾")!=string::npos&&sample.find("末尾")<sample.find("STREAM-END"),"stream order");
+        }
+        t.quit();
+    }
+    {
+        ConsoleTest t;
+        t.start(exe,L"");t.expect("输入 /auth");
+        t.send("/jobs run --background --timeout 10 -- sleep 1; echo JOB-DONE\r");
+        t.expect("jobId");t.send("draft-job");t.expect("draft-job");
+        t.expect("后台任务结果");t.expect("stdout 节选");
+        t.send("-intact");t.expect("draft-job-intact");t.send("\x15");Sleep(60);
+        t.quit();
+    }
+    {
         auto sessions=app/"data/sessions";
         fs::create_directories(sessions);
         using json=nlohmann::json;

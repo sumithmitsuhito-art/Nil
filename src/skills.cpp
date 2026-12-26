@@ -979,7 +979,8 @@ void skillSession(Context& c){
     if(!c.child&&!c.safe&&c.state.value("gradedSession","")!=c.session)Registry(c).session();
 }
 
-json skillTools(Context& c){
+static SkillText registryText(Context& c,Registry& registry);
+json skillTools(Context& c,SkillText* instructions){
     json tools=json::array();
     if(c.child) return tools;
     auto add=[&](string name,string desc,string fields){
@@ -1005,6 +1006,7 @@ json skillTools(Context& c){
         "action query id revision description");
     Registry registry(c);
     registry.overlay();
+    if(instructions)*instructions=registryText(c,registry);
     for(auto& [id,m]:c.state["activeSkills"].items()){
         auto& rows=registry.index.at("entries");
         if(!rows.contains(id)||!registry.visible(rows.at(id))||rows.at(id).value("disabled",false)||rows.at(id).at("revision")!=m.at("revision"))continue;
@@ -1013,13 +1015,10 @@ json skillTools(Context& c){
     }
     return tools;
 }
-SkillText skillText(Context& c){
-    if(c.safe||c.child) return {};
-    Registry registry(c);
+static SkillText registryText(Context& c,Registry& registry){
     SkillText text;
     size_t directory=0;
     auto& active=c.state["activeSkills"];
-    registry.overlay();
     for(auto& [id,row]:registry.index.at("entries").items()){
         if(!registry.visible(row)||row.value("disabled",false)||row.value("isUI",false)) continue;
         if(active.contains(id)){
@@ -1034,6 +1033,12 @@ SkillText skillText(Context& c){
         }
     }
     return text;
+}
+SkillText skillText(Context& c){
+    if(c.safe||c.child)return {};
+    Registry registry(c);
+    registry.overlay();
+    return registryText(c,registry);
 }
 string skillPrompt(Context& c){return skillText(c).full();}
 json skillCall(Context& c,const string& name,const json& args){

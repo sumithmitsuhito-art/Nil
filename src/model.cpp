@@ -6,6 +6,7 @@
 #include <regex>
 #include <unordered_set>
 #include <chrono>
+#include <string_view>
 #include <thread>
 #include <iomanip>
 #include <sstream>
@@ -27,7 +28,7 @@ struct HttpHandle {
     HttpHandle(const HttpHandle&)=delete;
 };
 struct Connection {
-    HttpHandle session{WinHttpOpen(L"Nil/0.9.3",WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,nullptr,nullptr,WINHTTP_FLAG_ASYNC)};
+    HttpHandle session{WinHttpOpen(L"Nil/0.9.4",WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,nullptr,nullptr,WINHTTP_FLAG_ASYNC)};
     HttpHandle host{WinHttpConnect(session.h,L"api.deepseek.com",443,0)};
 };
 
@@ -156,10 +157,15 @@ struct Stream {
     string pending,args,reason,text;
     bool started=false,open=false,done=false,invalidTool=false,finalUsage=false;
     steady_clock::time_point begin=steady_clock::now();
-    double firstBlock=-1.;
+    double firstBlock=-1.,firstText=-1.;
     size_t sentBytes=0;
     std::time_t requested=std::time(nullptr);
     std::set<string> ids;
+    void show(const string& value,const string& role){
+        if(!value.empty()&&firstText<0)firstText=duration<double>(steady_clock::now()-begin).count();
+        if(c.streamText)c.streamText(value,role);
+        else c.output(value,role);
+    }
     static void require(bool ok){if(!ok) throw runtime_error("DeepSeek 流不完整或格式错误，未执行工具");}
     void event(const json& e){
         auto type=e.at("type").get<string>();
@@ -191,12 +197,13 @@ struct Stream {
             if(firstBlock<0)firstBlock=duration<double>(steady_clock::now()-begin).count();
             blocks.push_back(e.at("content_block"));open=true;args.clear();
             if(blocks.back().at("type")=="thinking"){
+                if(!c.display)c.output("\n[思考] ","thinking");
+                auto s=blocks.back().value("thinking","");if(!s.empty())show(s,"thinking");
                 if(c.progress)c.progress("思考中");
-                c.output((c.display?string():"\n[思考] ")+blocks.back().value("thinking",""),"thinking");
             }
             if(blocks.back().at("type")=="text"){
+                auto s=blocks.back().value("text","");text+=s;if(!s.empty())show(s,"assistant");
                 if(c.progress)c.progress("回答中");
-                auto s=blocks.back().value("text","");text+=s;if(!s.empty())c.output(s,"assistant");
             }
             return;
         }
@@ -211,7 +218,10 @@ struct Stream {
                 if(!args.empty()) b["input"]=json::parse(args,nullptr,false);
                 if(!b.contains("input")||!b.at("input").is_object())invalidTool=true;
             }
-            if(b.at("type")=="thinking")c.output("\n","thinking");
+            if(b.at("type")=="thinking"){
+                if(c.streamText)c.streamText("\n","thinking");
+                else c.output("\n","thinking");
+            }
             open=false;return;
         }
         require(type=="content_block_delta");
@@ -220,7 +230,7 @@ struct Stream {
             require(b.at("type")=="text");
             auto& s=d.at("text").get_ref<const string&>();
             if(!b.contains("text"))b["text"]="";
-            b["text"].get_ref<string&>()+=s;text+=s;c.output(s,"assistant");
+            b["text"].get_ref<string&>()+=s;text+=s;show(s,"assistant");
         }else if(t=="input_json_delta"){
             require(b.at("type")=="tool_use");args+=d.at("partial_json").get<string>();
         }else if(t=="thinking_delta"||t=="signature_delta"){
@@ -229,16 +239,16 @@ struct Stream {
             auto& s=d.at(field).get_ref<const string&>();
             if(!b.contains(field))b[field]="";
             b[field].get_ref<string&>()+=s;
-            if(t=="thinking_delta")c.output(s,"thinking");
+            if(t=="thinking_delta")show(s,"thinking");
         }else require(false);
     }
     void feed(string chunk){
         pending+=chunk;
         size_t start=0,pos;
         while((pos=pending.find('\n',start))!=string::npos){
-            auto line=pending.substr(start,pos-start);start=pos+1;
-            if(!line.empty()&&line.back()=='\r')line.pop_back();
-            if(line.rfind("data:",0)==0&&line!="data: [DONE]") event(json::parse(line.substr(5)));
+            auto line=std::string_view(pending).substr(start,pos-start);start=pos+1;
+            if(!line.empty()&&line.back()=='\r')line.remove_suffix(1);
+            if(line.substr(0,5)=="data:"&&line!="data: [DONE]")event(json::parse(line.begin()+5,line.end()));
         }
         pending.erase(0,start);
     }
@@ -250,11 +260,12 @@ struct Stream {
     }
 };
 
-json catalog(Context& c){
+json catalog(Context& c,SkillText* instructions=nullptr){
+    if(instructions)instructions->instructions.clear();
     json tools=json::array();
     if(!c.state.value("trusted",false)||c.safe) return tools;
     auto all=runtimeTools(c);
-    if(!c.child) for(auto& t:skillTools(c)) all.push_back(t);
+    if(!c.child) for(auto& t:skillTools(c,instructions)) all.push_back(std::move(t));
     std::set<string> seen;
     for(auto& t:all){
         auto n=t.at("name").get<string>();
@@ -263,7 +274,7 @@ json catalog(Context& c){
             if(n=="subagent"||n=="skill"||std::find(permitted.begin(),permitted.end(),n)==permitted.end())continue;
         }
         if(!seen.insert(n).second) throw runtime_error("工具名重复 "+n);
-        tools.push_back(t);
+        tools.push_back(std::move(t));
     }
     return tools;
 }
@@ -287,7 +298,7 @@ static string corePrompt(Context& c,const json& tools){
             "只按下一次请求中的工具表调用新能力，验证实际结果后继续原任务。"
             "禁止将密钥、私有样本或临时任务内容写入技能，禁止绕过禁用、锁定或权限设置。\n";
         if(n=="subagent") s+="仅按用户授权委派，明确范围和验收，独立复核。\n";
-        if(n=="bash") s+="命令使用 Git Bash。后台任务按 ID 查询，命令等待返回不等于任务结束。\n";
+        if(n=="bash") s+="命令使用 Git Bash。后台任务按 ID 查询，命令等待返回不等于任务结束。后台状态更新优先于旧摘要，失联先查现场，不自动重跑。\n";
         if(n=="edit") s+="修改前读原文。定位失败时重读，避免覆盖外部改动。\n";
     }
     return s+"\n"+c.rules+"\n"+c.state.value("system","");
@@ -332,11 +343,13 @@ static string loop(Context& c,const string& prompt,Transport transport){
     int repeats=0;
     for(int turn=0;turn<48&&!(*c.cancel);++turn){
         initRuntime(c);
+        deliverJobs(c);
+        history.appendJobUpdates(c);
         auto extra=agentMessages(c);
         if(!extra.empty()) history.user(c,extra,true);
-        auto tools=catalog(c);
+        SkillText skills;
+        auto tools=catalog(c,&skills);
         auto core=corePrompt(c,tools);
-        auto skills=c.state.value("trusted",false)?skillText(c):SkillText{};
         auto revs=versions(c);
         auto& prefix=history.prefix;
         auto prepare=[&]{
@@ -349,14 +362,24 @@ static string loop(Context& c,const string& prompt,Transport transport){
             if(prefix.model.empty())overhead=prepare();
             json body={{"model",c.model},{"max_tokens",history.outputLimit(c,overhead)},{"stream",true},
                 {"system",prefix.system},{"thinking",{{"type",c.thinking=="off"?"disabled":"enabled"}}}};
-            body["messages"]=prefix.render(history.messages);
+            if(!prefix.events.empty())body["messages"]=prefix.render(history.messages);
             if(c.thinking!="off")body["output_config"]={{"effort",c.thinking}};
             if(!prefix.tools.empty())body["tools"]=prefix.tools;
             return body;
         };
         auto body=build();
         Stream stream{c};
-        try{history.request(c,body,stream,transport,false);}
+        auto send=[&]{
+            // Without synthetic prefix events the wire history is identical.
+            // Lend it to the synchronous transport, restoring it even on retry.
+            if(!prefix.events.empty())return history.request(c,body,stream,transport,false);
+            auto& messages=body["messages"];
+            messages.swap(history.messages);
+            struct Restore {json& a;json& b;~Restore(){a.swap(b);}} restore{messages,history.messages};
+            history.request(c,body,stream,transport,false);
+            if(!stream.sentBytes)stream.sentBytes=body.dump().size();
+        };
+        try{send();}
         catch(const UpdateRejected&){
             if(stream.started||prefix.events.empty()||*c.cancel)throw;
             c.models.at(c.model).addition=false;
@@ -364,14 +387,14 @@ static string loop(Context& c,const string& prompt,Transport transport){
             c.emit("服务端拒绝增量加载，本进程该模型改用完整工具表，重试本次请求。\n");
             body=build();
             stream.begin=steady_clock::now();stream.requested=std::time(nullptr);
-            history.request(c,body,stream,transport,false);
+            send();
         }
         catch(const Overflow&){
             if(stream.started)throw;
             history.compact(c,"服务端上下文超限",transport,overhead,true);
             body=build();
             stream.begin=steady_clock::now();stream.requested=std::time(nullptr);
-            history.request(c,body,stream,transport,false);
+            send();
         }
         if(auto actual=measuredInput(stream.usage);actual>0)
             history.rate=std::clamp(1.1*actual/(stream.sentBytes?stream.sentBytes:body.dump().size()),0.28,1.0);
